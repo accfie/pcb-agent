@@ -29,6 +29,11 @@ OUT = ROOT / "out" / "auto"
 WEB = ROOT / "web"
 PORT_DEFAULT = 8765
 
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import erc_report  # noqa: E402  （ERC 检查逻辑与命令行共用一份）
+
 # 全局运行状态（单任务，够用）
 STATE = {
     "state": "idle",          # idle | running | done | error
@@ -222,6 +227,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "需求太长了，请控制在 500 字以内"}, 400)
             threading.Thread(target=run_pipeline, args=(req,), daemon=True).start()
             return self._json({"ok": True})
+
+        if parsed.path == "/api/erc":
+            name = (data.get("name") or "").strip()
+            if not name.lower().endswith(".kicad_sch"):
+                return self._json({"error": "只能检查 .kicad_sch 原理图文件"}, 400)
+            target = (OUT / name).resolve()
+            if not str(target).startswith(str(OUT.resolve())) or not target.is_file():
+                return self._json({"error": "找不到这个原理图文件"}, 404)
+            res = erc_report.analyze(target)
+            if not res.get("ok"):
+                return self._json(res, 500)
+            res["report_url"] = "/api/file?name=%s" % quote(res["report"])
+            return self._json(res)
 
         if parsed.path == "/api/reset":
             with LOCK:

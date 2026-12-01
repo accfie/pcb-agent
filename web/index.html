@@ -135,6 +135,32 @@
 
   iframe.preview{width:100%;height:520px;border:1px solid var(--line);border-radius:10px;background:#fff;margin-top:14px}
 
+  /* ERC 检查 */
+  .toolbar{display:flex;align-items:center;gap:11px;margin:4px 0 14px;flex-wrap:wrap}
+  .erc-sum{
+    display:flex;align-items:center;gap:9px;padding:11px 14px;border-radius:9px;font-size:13px;
+    background:#f8fafc;border:1px solid var(--line);color:#334155;margin-bottom:12px;
+  }
+  .erc-sum.warn{background:#fffbeb;border-color:#fde68a;color:#8a5300}
+  .erc-sum.bad{background:#fef2f2;border-color:#fecaca;color:#991b1b}
+  .erc-sum.good{background:#ecfdf5;border-color:#a7f3d0;color:#065f46}
+  .erc-item{
+    border:1px solid var(--line);border-radius:9px;padding:11px 13px;margin-bottom:9px;background:#fff;
+  }
+  .erc-line{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+  .badge{
+    font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;white-space:nowrap;
+  }
+  .badge.l0{background:#f1f5f9;color:#64748b}
+  .badge.l1{background:#eff6ff;color:#1d4ed8}
+  .badge.l2{background:#fef3c7;color:#92400e}
+  .badge.l3{background:#fee2e2;color:#991b1b}
+  .ename{font-family:var(--mono);font-size:12.5px;color:#334155;font-weight:600}
+  .ecount{font-size:12px;color:var(--muted)}
+  .ewhy{color:var(--muted);font-size:12.5px;margin-top:5px;line-height:1.55}
+  .spin{display:inline-block;animation:rot 1s linear infinite}
+  @keyframes rot{to{transform:rotate(360deg)}}
+
   .empty{color:var(--muted);text-align:center;padding:26px 10px;font-size:13px}
   .err{margin-top:10px;padding:11px 14px;border-radius:9px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:13px}
   footer{color:#9aa5b4;font-size:12px;text-align:center;margin-top:26px}
@@ -192,6 +218,11 @@
   <div class="card" id="resultCard" style="display:none">
     <div class="label">结果</div>
     <div id="verdictBox"></div>
+    <div class="toolbar">
+      <button class="ghost" id="ercBtn"><span id="ercIcon">⚡</span> <span id="ercText">运行电气检查 (ERC)</span></button>
+      <span class="hint" id="ercHint">查空脚、电源未驱动、标签悬空等电气问题</span>
+    </div>
+    <div id="ercBox"></div>
     <div class="files" id="files"></div>
     <div id="previewBox"></div>
   </div>
@@ -202,7 +233,7 @@
 <script>
 const $ = (s) => document.querySelector(s);
 const logEl = $("#log"), btn = $("#runBtn"), reqEl = $("#req");
-let polling = null, lastLineCount = 0, currentArtifacts = [], sawVerdict = null;
+let polling = null, lastLineCount = 0, currentArtifacts = [], currentSch = null;
 
 // ---------- 环境检测 ----------
 fetch("/api/health").then(r => r.json()).then(d => {
@@ -385,7 +416,72 @@ function showResult(d) {
       '<iframe class="preview" src="' + pdf.url + '"></iframe></div>'
     : "";
 
-  if (pdf) currentArtifacts = files;
+  currentArtifacts = files;
+  // 记住本次的原理图，供 ERC 使用；同时清掉上一轮的检查结果
+  const sch = files.find(f => f.kind === "kicad");
+  currentSch = sch ? sch.name : null;
+  $("#ercBox").innerHTML = "";
+  $("#ercBtn").disabled = !currentSch;
+  $("#ercHint").textContent = currentSch
+    ? "查空脚、电源未驱动、标签悬空等电气问题"
+    : "本次没有生成原理图，无法检查";
+}
+
+// ---------- ERC 电气检查 ----------
+$("#ercBtn").addEventListener("click", async () => {
+  if (!currentSch) return;
+  const btn = $("#ercBtn");
+  btn.disabled = true;
+  $("#ercIcon").innerHTML = '<span class="spin">◌</span>';
+  $("#ercText").textContent = "检查中…";
+  $("#ercHint").textContent = "正在调用 KiCad 的 ERC（约 2 秒）";
+  $("#ercBox").innerHTML = '<div class="empty">正在运行电气规则检查…</div>';
+
+  try {
+    const r = await fetch("/api/erc", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: currentSch })
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || "检查失败");
+    renderErc(d);
+    $("#ercHint").textContent = "检查对象：" + currentSch;
+  } catch (err) {
+    $("#ercBox").innerHTML = '<div class="err">' + escapeHtml(String(err.message)) + "</div>";
+    $("#ercHint").textContent = "检查失败";
+  } finally {
+    btn.disabled = false;
+    $("#ercIcon").textContent = "⚡";
+    $("#ercText").textContent = "重新检查";
+  }
+});
+
+const LEVEL_CLASS = { "可忽略": 0, "多为正常": 1, "需注意": 2, "严重": 3 };
+
+function renderErc(d) {
+  if (!d.total) {
+    $("#ercBox").innerHTML = '<div class="erc-sum good">✓ 没有电气规则违规项，这块图干净。</div>';
+    return;
+  }
+  const cls = d.level === 2 ? "bad" : d.level === 1 ? "warn" : "good";
+  const mark = d.level === 2 ? "✕" : d.level === 1 ? "!" : "✓";
+  let html = '<div class="erc-sum ' + cls + '"><b>' + mark + " 共 " + d.total + " 条</b> · " +
+             escapeHtml(d.verdict) + "</div>";
+  for (const it of d.items) {
+    const c = it.level in LEVEL_CLASS ? LEVEL_CLASS[it.level] : 2;
+    html += '<div class="erc-item"><div class="erc-line">' +
+            '<span class="badge l' + c + '">' + escapeHtml(it.level) + "</span>" +
+            '<span class="ename">' + escapeHtml(it.kind) + "</span>" +
+            '<span class="ecount">×' + it.count + "</span></div>" +
+            '<div class="ewhy">' + escapeHtml(it.why) + "</div></div>";
+  }
+  if (d.report_url) {
+    html += '<div style="margin-top:8px"><a href="' + d.report_url +
+            '" target="_blank" rel="noopener" style="font-size:12px;color:var(--accent);text-decoration:none">' +
+            "下载完整报告 →</a></div>";
+  }
+  $("#ercBox").innerHTML = html;
 }
 
 // ---------- 小工具 ----------

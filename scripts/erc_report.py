@@ -62,6 +62,60 @@ EXPLAIN = {
 }
 
 
+def analyze(sch: Path) -> dict:
+    """跑 ERC 并返回结构化结果（供命令行和网页界面共用）。
+
+    返回：
+        {"ok": True, "total": 47, "level": 1, "verdict": "...", "items": [...], "report": "..."}
+        或 {"ok": False, "error": "..."}
+    level: 0=只剩环境提示  1=需注意  2=有真实错误
+    """
+    cli = kicad_env.kicad_cli_path()
+    if not cli:
+        return {"ok": False, "error": "没找到 kicad-cli，无法运行 ERC"}
+
+    report = sch.with_suffix(".erc.rpt")
+    proc = subprocess.run(
+        [str(cli), "sch", "erc", "--output", str(report), "--severity-all", str(sch)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if not report.exists():
+        return {"ok": False, "error": "ERC 没跑起来：%s" % (proc.stderr or proc.stdout)[:400]}
+
+    text = report.read_text(encoding="utf-8", errors="replace")
+    kinds = Counter(re.findall(r"^\[([a-z_]+)\]:", text, re.M))
+    total = sum(kinds.values())
+
+    level = 0
+    items = []
+    for kind, count in kinds.most_common():
+        lvl, why = EXPLAIN.get(kind, ("未知", "未收录的检查项，建议在 KiCad 里看原文。"))
+        if lvl == "严重":
+            level = 2
+        elif lvl == "需注意" and level < 1:
+            level = 1
+        items.append({"kind": kind, "count": count, "level": lvl, "why": why})
+
+    verdict = {
+        0: "都是环境类提示，不影响电路正确性。",
+        1: "有需要注意的项，逐条确认是否为设计取舍。",
+        2: "存在真实错误，需要修。",
+    }[level]
+
+    return {
+        "ok": True,
+        "file": sch.name,
+        "total": total,
+        "level": level,
+        "verdict": verdict,
+        "items": items,
+        "report": report.name,
+    }
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("用法：python scripts/erc_report.py <原理图.kicad_sch>")
@@ -71,57 +125,29 @@ def main() -> int:
         print("[FAIL] 找不到文件：%s" % sch)
         return 2
 
-    cli = kicad_env.kicad_cli_path()
-    if not cli:
-        print("[FAIL] 没找到 kicad-cli，无法运行 ERC")
-        return 2
-
-    report = sch.with_suffix(".erc.rpt")
     print("=" * 68)
     print(" ERC 电气规则检查：%s" % sch.name)
     print("=" * 68)
 
-    proc = subprocess.run(
-        [str(cli), "sch", "erc", "--output", str(report), "--severity-all", str(sch)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if not report.exists():
-        print("[FAIL] ERC 没跑起来：%s" % (proc.stderr or proc.stdout)[:400])
+    result = analyze(sch)
+    if not result.get("ok"):
+        print("[FAIL] %s" % result.get("error"))
         return 1
 
-    text = report.read_text(encoding="utf-8", errors="replace")
-    kinds = Counter(re.findall(r"^\[([a-z_]+)\]:", text, re.M))
-    total = sum(kinds.values())
-
-    if total == 0:
+    if result["total"] == 0:
         print("[ OK ] 没有违规项")
         return 0
 
-    print("共 %d 条，按类型分组：" % total)
+    print("共 %d 条，按类型分组：" % result["total"])
     print()
-    worst = 0
-    for kind, count in kinds.most_common():
-        level, why = EXPLAIN.get(kind, ("未知", "未收录的检查项，建议在 KiCad 里看原文。"))
-        if level == "严重":
-            worst = 2
-        elif level == "需注意" and worst < 1:
-            worst = 1
-        print("  %-26s ×%-3d  [%s]" % (kind, count, level))
-        print("      %s" % why)
+    for item in result["items"]:
+        print("  %-26s ×%-3d  [%s]" % (item["kind"], item["count"], item["level"]))
+        print("      %s" % item["why"])
     print()
-    print("完整报告：%s" % report)
+    print("完整报告：%s" % result["report"])
     print()
-    if worst == 2:
-        print("结论：存在真实错误，需要修。")
-        return 1
-    if worst == 1:
-        print("结论：有需要注意的项，逐条确认是否为设计取舍。")
-        return 0
-    print("结论：剩下的都是环境类提示，不影响电路正确性。")
-    return 0
+    print("结论：%s" % result["verdict"])
+    return 1 if result["level"] == 2 else 0
 
 
 if __name__ == "__main__":

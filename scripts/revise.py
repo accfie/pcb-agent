@@ -127,7 +127,7 @@ def main() -> int:
 
     src = Path(args.net)
     if not src.exists():
-        print("[FAIL] 找不到 %s —— 先跑一次 一键运行.bat 生成它。" % src)
+        print("[FAIL] 找不到 %s —— 先在网页版或 scripts/auto_run.py 生成一次。" % src)
         return 2
 
     print()
