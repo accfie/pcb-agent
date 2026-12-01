@@ -36,7 +36,8 @@
 
 网页下方直接内嵌了 PDF，也可以双击 `out/auto/xxx.pdf`。
 
-**别指望它好看**——自动生成的图是"货架式"排布，每个引脚外拉一小段线、末端挂网络标签。
+自动生成的图是"单行排布 + 正交导线"：元件排成一行，导线走元件上下方的通道，
+每个网络的名字标签挂在干线左端。它已经是一张真正的电路图，但谈不上美观。
 你要看的不是美观，而是这五件事：
 
 | 看什么 | 怎么判断 | 常见问题 |
@@ -135,6 +136,22 @@ ERC 是 KiCad 自带的电气规则检查，专查空脚、电源未驱动、输
 点确定忽略即可。跑一次 KiCad 让它建好库表，以后就不再提示。
 
 ---
+
+## 第 6 层：PCB 的 DRC 检查（有 PCB 时）
+
+```bash
+# 1) 生成 PCB（必须用 KiCad 自带 python，因为要用 pcbnew）
+"D:\apps\KiCad\bin\python.exe" scripts/netlist_to_pcb.py out/auto/Board_netlist.json
+
+# 2) 跑 DRC
+kicad-cli pcb drc --output out/auto/drc.rpt out/auto/Board.kicad_pcb
+```
+
+看两个数字：**"发现 N 条违规项"和"发现 N 个未连接的项目"**。两者都为 0 才算布通。
+
+- `unconnected_items` → 有网络没连上，回到原理图/网表查；
+- `shorting_items` → 两条不同网络的铜连在一起，必须修；
+- `copper_edge_clearance` → 铜离板边太近，加大板框或移线。
 
 ## 一句话总结
 

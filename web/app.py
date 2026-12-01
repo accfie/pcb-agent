@@ -67,6 +67,7 @@ def _collect_artifacts(since: float) -> list:
         kind = {
             ".pdf": "pdf",
             ".kicad_sch": "kicad",
+            ".kicad_pcb": "pcb",
             ".json": "json",
             ".csv": "csv",
             ".md": "md",
@@ -80,7 +81,7 @@ def _collect_artifacts(since: float) -> list:
                 "url": "/api/file?name=%s" % quote(p.name),
             }
         )
-    order = {"pdf": 0, "kicad": 1, "md": 2, "csv": 3, "json": 4}
+    order = {"pdf": 0, "kicad": 1, "pcb": 2, "md": 3, "csv": 4, "json": 5}
     items.sort(key=lambda x: order.get(x["kind"], 9))
     return items
 

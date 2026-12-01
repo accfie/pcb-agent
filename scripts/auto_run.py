@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -89,7 +90,7 @@ def main() -> int:
             for f in fixes:
                 print("  " + f)
             print()
-        print("[3/5] 校验结构 ……")
+        print("[3/6] 校验结构 ……")
         result = mvp.step_validate(netlist, bom, False, args.requirement)
         # 校验失败时会重试并返回新对象，后续必须用这一份，否则改的和写出去的不是同一份
         netlist = result["netlist"]
@@ -117,7 +118,7 @@ def main() -> int:
 
     # 4：原理图 + PDF
     print()
-    print("[4/5] 生成原理图 ……")
+    print("[4/6] 生成原理图 ……")
     board = (netlist.get("board") or {}).get("name", "board")
     sch_path = OUT / ("%s.kicad_sch" % board)
     try:
@@ -141,7 +142,7 @@ def main() -> int:
 
     # 5：对账
     print()
-    print("[5/5] 对账 ……")
+    print("[5/6] 对账 ……")
     proc = subprocess.run(
         [
             sys.executable,
@@ -157,6 +158,41 @@ def main() -> int:
     )
     if proc.stdout:
         print(proc.stdout.rstrip())
+
+    # 6：PCB（封装 + 板框 + 两层走线），需要 KiCad 自带 python（pcbnew）
+    print()
+    print("[6/6] 生成 PCB ……")
+    kpy = kicad_env.bundled_python()
+    pcb_path = OUT / ("%s.kicad_pcb" % board)
+    if kpy and cli:
+        proc = subprocess.run(
+            [str(kpy), str(ROOT / "scripts" / "netlist_to_pcb.py"), str(paths["net"]), str(pcb_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(ROOT),
+        )
+        if pcb_path.exists():
+            print("  [ OK ] %s" % pcb_path.name)
+            drc = subprocess.run(
+                [str(cli), "pcb", "drc", "--output", str(OUT / ("%s_drc.rpt" % board)), str(pcb_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            m = re.search(r"发现 (\d+) 条违规项", drc.stdout or "")
+            u = re.search(r"发现 (\d+) 个未连接", drc.stdout or "")
+            if m:
+                n = int(m.group(1))
+                tag = "OK" if n == 0 else "WARN"
+                print("  [%s ] DRC 违规 %d 条，未连接 %s 个" % (tag.rjust(4), n, u.group(1) if u else "?"))
+        else:
+            print("  [WARN] PCB 没生成，输出如下：")
+            print((proc.stdout or proc.stderr or "")[-600:])
+    else:
+        print("  [SKIP] 没找到 KiCad 自带 python，跳过 PCB")
 
     print()
     print("=" * 68)

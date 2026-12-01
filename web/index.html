@@ -126,6 +126,7 @@
   }
   .ficon.pdf{background:#dc2626}
   .ficon.kicad{background:#0284c7}
+  .ficon.pcb{background:#7c3aed}
   .ficon.md{background:#475569}
   .ficon.csv{background:#059669}
   .ficon.json{background:#d97706}
@@ -211,6 +212,7 @@
       <div class="step" data-i="3"><i>3</i>结构校验</div>
       <div class="step" data-i="4"><i>4</i>生成原理图</div>
       <div class="step" data-i="5"><i>5</i>反导对账</div>
+      <div class="step" data-i="6"><i>6</i>生成 PCB</div>
     </div>
     <div class="log" id="log"><div class="dim">等待开始…</div></div>
   </div>
@@ -317,6 +319,7 @@ async function tick() {
     $("#runIcon").textContent = "▶";
     $("#hint").textContent = "耗时 " + d.elapsed + " 秒";
     if (d.state === "done") {
+      setSteps(7);  // 全部完成：6 步都变绿
       showResult(d);
     } else {
       $("#resultCard").style.display = "block";
@@ -369,7 +372,7 @@ function setSteps(current) {
 function updateSteps(lines) {
   let cur = 0, finished = false;
   for (const l of lines) {
-    const m = l.match(/^\[(\d)\/5\]/);
+    const m = l.match(/^\[(\d)\/6\]/);
     if (m) cur = Math.max(cur, +m[1]);
     if (/结论：全部一致/.test(l)) { finished = true; cur = 5; }
   }
@@ -384,7 +387,7 @@ function fmtSize(n) {
   return n + " B";
 }
 
-const KIND_LABEL = { pdf: "PDF", kicad: "SCH", md: "MD", csv: "CSV", json: "JSON", net: "NET" };
+const KIND_LABEL = { pdf: "PDF", kicad: "SCH", pcb: "PCB", md: "MD", csv: "CSV", json: "JSON", net: "NET" };
 
 function showResult(d) {
   const allOk = (d.lines || []).some(l => /结论：全部一致/.test(l));

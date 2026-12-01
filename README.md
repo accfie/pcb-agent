@@ -81,8 +81,10 @@ python scripts/revise.py "删除 C5"
 
 第 3 步通过（`全部一致`）就等于证明了：**KiCad 认定的连接关系和你给的 JSON 完全相同**。
 
-原理图用「网络标签」连接：每个引脚外拉 2.54mm 短线、末端挂同名标签，
-所以无需布线算法，电气上完全正确，只是排版不好看——自动生成的图都这样。
+原理图用**正交导线**连接：元件排成一行，引脚经"逃逸车道"走到上下布线通道，
+再按网络用横平竖直的导线连通（每个网络另挂一个名字标签，方便阅读与对账）。
+布线器会主动避开三类会真短路的几何关系（共线重叠、端点落在别的线上、端点重合），
+十字交叉则允许——KiCad 里交叉不算连接。
 
 ## 三个双击入口
 
@@ -144,8 +146,10 @@ pcb-agent/
 │   ├── check_netlist.py     # 连接关系 JSON 结构校验
 │   ├── netlist_to_sch.py    # 连接关系 JSON -> KiCad 原理图
 │   ├── verify_sch.py        # 原理图对账（反导网表逐网络比对）
+│   ├── netlist_to_pcb.py    # 连接关系 JSON -> PCB（需 KiCad 自带 python）
 │   ├── erc_report.py        # ERC 电气规则检查（结果翻译成人话）
 │   ├── revise.py            # 第 5 步：一句话改设计并重新生成
+│   ├── erc_report.py        # ERC 电气规则检查（结果翻译成人话）
 │   └── md_to_docx.py        # 设计报告 Markdown -> Word
 ├── docs/
 │   ├── zero-to-week1.md     # 零基础完全手册（GitHub / 电路常识 / KiCad 手把手）
@@ -182,6 +186,20 @@ KiCad 8 **没有**官方 eeschema Python API（`pcbnew` 只管 PCB）。可行�
 
 **Q：控制台中文乱码。**
 用 Windows Terminal 或 VS Code 内置终端；CMD 里先执行 `chcp 65001`。
+
+## PCB 生成
+
+原理图 OK 之后可以继续出 PCB（封装 + 板框 + 两层走线）。**必须用 KiCad 自带的 Python**（要 `pcbnew`）：
+
+```bash
+"D:\apps\KiCad\bin\python.exe" scripts/netlist_to_pcb.py out/auto/Board_netlist.json
+kicad-cli pcb drc --output out/auto/drc.rpt out/auto/Board.kicad_pcb
+```
+
+布线方式：每个焊盘在 F.Cu 上横向逃出封装 → 竖直落到自己的通道高度 → 过孔切到 B.Cu，
+同网络的过孔在 B.Cu 上用水平干线串起来。两层分工，交叉不算短路。
+
+实测两块板都是 **DRC 0 违规、0 未连接**，但布局是"一行排开"，属于工程雏形，不是可投产的板子。
 
 ## 生成之后怎么检查
 

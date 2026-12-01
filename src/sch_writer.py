@@ -534,9 +534,17 @@ def build_schematic(netlist: dict, project_name: str = "pcb-agent") -> Tuple[str
     return "\n".join(parts), warnings
 
 
-def netlist_to_file(netlist: dict, out_path: Path, project_name: str = "pcb-agent") -> List[str]:
+def netlist_to_file(
+    netlist: dict, out_path: Path, project_name: str = "pcb-agent", style: str = "wire"
+) -> List[str]:
+    """style="wire" 用真实导线连接（默认）；style="label" 用网络标签。"""
     notes = fix_symbols(netlist)
-    text, warnings = build_schematic(netlist, project_name)
+    if style == "wire":
+        from . import sch_wired
+
+        text, warnings = sch_wired.build(netlist, project_name)
+    else:
+        text, warnings = build_schematic(netlist, project_name)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(text, encoding="utf-8")
     return notes + warnings

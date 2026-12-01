@@ -107,17 +107,17 @@ def mock_bom() -> dict:
 
 def step_bom(requirement: str, mock: bool) -> dict:
     if mock:
-        print("[1/3] 生成 BOM …… mock 模式，读取本地样例")
+        print("[1/6] 生成 BOM …… mock 模式，读取本地样例")
         return mock_bom()
-    print("[1/3] 生成 BOM …… 调用模型")
+    print("[1/6] 生成 BOM …… 调用模型")
     return llm.chat_json(BOM_SYSTEM, "需求：%s" % requirement)
 
 
 def step_netlist(bom: dict, mock: bool) -> dict:
     if mock:
-        print("[2/3] 生成连接关系 …… mock 模式，读取本地样例")
+        print("[2/6] 生成连接关系 …… mock 模式，读取本地样例")
         return llm.load_mock_netlist()
-    print("[2/3] 生成连接关系 …… 调用模型")
+    print("[2/6] 生成连接关系 …… 调用模型")
     payload = enrich_bom_with_pins(bom)
     return llm.chat_json(
         NET_SYSTEM, "BOM 如下：\n%s" % json.dumps(payload, ensure_ascii=False)
