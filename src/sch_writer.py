@@ -270,6 +270,11 @@ def _fmt(v: float) -> str:
     return s if s not in ("", "-0") else "0"
 
 
+def _snap_to_grid(v: float, grid: float = 1.27) -> float:
+    """把坐标吸附到 KiCad 栅格上，消除 ERC 的 endpoint_off_grid 警告。"""
+    return round(v / grid) * grid
+
+
 def _dir(angle: int) -> Tuple[float, float]:
     a = angle % 360
     return {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}.get(a, (0.0, 0.0))
@@ -340,8 +345,10 @@ def build_schematic(netlist: dict, project_name: str = "pcb-agent") -> Tuple[str
             cx = MARGIN
             cy += row_h + GAP
             row_h = 0.0
-        sx = cx + STUB_MM - minx
-        sy = cy + STUB_MM + maxy
+        # 吸附到 1.27mm 栅格：KiCad 的 ERC 会对"引脚/连线未对齐栅格"报 warning，
+        # 而引脚偏移量本身就是 1.27 的整数倍，只要把符号原点也落在栅格上就不会偏。
+        sx = _snap_to_grid(cx + STUB_MM - minx)
+        sy = _snap_to_grid(cy + STUB_MM + maxy)
         placed[ref] = (sx, sy)
         cx += w + GAP
         row_h = max(row_h, h)
@@ -439,6 +446,66 @@ def build_schematic(netlist: dict, project_name: str = "pcb-agent") -> Tuple[str
                 "    (effects (font (size 1.27 1.27)) (justify %s bottom))\n"
                 "    (uuid %s)\n  )"
                 % (name, _fmt(ex), _fmt(ey), just, _uid())
+            )
+
+    # 电源网络补 PWR_FLAG。
+    # 本方案用网络标签代替电源符号，KiCad 会认为 VCC/GND 上没有"驱动源"，ERC 报
+    # power_pin_not_driven。给每个电源网络挂一个 PWR_FLAG 声明它由外部供电即可消除。
+    POWER_NETS = (
+        "VCC", "GND", "+5V", "+3V3", "+12V", "VDD", "VSS", "VIN", "VBAT", "AVCC",
+    )
+    flag_block = lib.block("power:PWR_FLAG")
+    if flag_block:
+        lib_blocks["power:PWR_FLAG"] = flag_block
+        flag_idx = 0
+        for net in netlist.get("nets", []):
+            if net.get("name", "") not in POWER_NETS:
+                continue
+            anchor = None
+            for node in net.get("nodes", []):
+                key = (str(node.get("ref")), str(node.get("pin")))
+                if key in pin_abs:
+                    anchor = pin_abs[key]
+                    break
+            if not anchor:
+                continue
+            flag_idx += 1
+            fx, fy = anchor[0], anchor[1]
+            symbol_chunks.append(
+                "\n".join(
+                    [
+                        '  (symbol (lib_id "power:PWR_FLAG") (at %s %s 0) (unit 1)'
+                        % (_fmt(fx), _fmt(fy)),
+                        "    (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no)",
+                        "    (uuid %s)" % _uid(),
+                        '    (property "Reference" "#FLG%d" (at %s %s 0)'
+                        % (flag_idx, _fmt(fx), _fmt(fy - 1.905)),
+                        "      (effects (font (size 1.27 1.27)) hide)",
+                        "    )",
+                        '    (property "Value" "PWR_FLAG" (at %s %s 0)'
+                        % (_fmt(fx), _fmt(fy + 3.81)),
+                        "      (effects (font (size 1.27 1.27)) hide)",
+                        "    )",
+                        '    (property "Footprint" "" (at %s %s 0)' % (_fmt(fx), _fmt(fy)),
+                        "      (effects (font (size 1.27 1.27)) hide)",
+                        "    )",
+                        '    (property "Datasheet" "~" (at %s %s 0)' % (_fmt(fx), _fmt(fy)),
+                        "      (effects (font (size 1.27 1.27)) hide)",
+                        "    )",
+                        '    (property "Description" "" (at %s %s 0)' % (_fmt(fx), _fmt(fy)),
+                        "      (effects (font (size 1.27 1.27)) hide)",
+                        "    )",
+                        "    (pin \"1\" (uuid %s))" % _uid(),
+                        "    (instances",
+                        '      (project "%s"' % project_name,
+                        '        (path "/%s"' % rooted,
+                        '          (reference "#FLG%d") (unit 1)' % flag_idx,
+                        "        )",
+                        "      )",
+                        "    )",
+                        "  )",
+                    ]
+                )
             )
 
     parts = [

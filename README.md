@@ -2,7 +2,21 @@
 
 输入一句自然语言（例如「帮我设计一块 Arduino 最小系统板」），由 Agent 产出 **BOM 元器件清单 → 引脚级连接关系（JSON）→ KiCad 可打开的原理图**。
 
-> 课程大作业项目仓库。当前进度：**W1 环境搭建 + 脚手架**。
+> 课程大作业项目仓库。五步走已全部打通，支持**网页界面 / 双击全自动 / 无密钥人工中转**三种入口。
+
+---
+
+## 四种使用方式
+
+| 入口 | 适用 | 操作 |
+|---|---|---|
+| **网页界面** | 演示、录视频、答辩 | 双击 `一键网页版.bat`，浏览器里输入需求 |
+| 全自动 | 有 API 密钥，要速度 | 双击 `一键全自动.bat` |
+| 人工中转 | 没有 API 密钥 | 双击 `一键运行.bat`，复制粘贴两轮 |
+| 交互修正 | 改参数 | 双击 `一键改参数.bat` |
+
+网页界面只用 Python 标准库，**不需要额外装包**：启动后自动打开 `http://localhost:8765`，
+输入需求点「开始生成」，页面上能看五阶段实时日志、对账结果、产物下载和内嵌 PDF 预览。
 
 ---
 
@@ -110,10 +124,15 @@ python scripts/mvp.py --mock
 
 ```
 pcb-agent/
-├── 一键运行.bat             # 双击运行完整流水线（无需命令行）
+├── 一键网页版.bat           # 双击打开本地网页界面（推荐）
+├── 一键全自动.bat           # 双击跑完整流水线（需 API 密钥）
+├── 一键运行.bat             # 双击运行人工中转流水线（无密钥）
 ├── 一键改参数.bat           # 双击做第 5 步：一句话改设计
 ├── 一键上传.bat             # 双击提交到 GitHub（无需命令行）
-├── deliverables/            # 交付物：设计报告、原理图 PDF/KiCad、BOM
+├── web/
+│   ├── app.py               # 本地网页服务（仅标准库）
+│   └── index.html           # 单页界面
+├── deliverables/            # 交付物：设计报告（md+docx）、原理图 PDF/KiCad、BOM
 ├── src/
 │   ├── settings.py          # 读取 .env 配置
 │   └── kicad_env.py         # 探测 KiCad 安装路径、自带 Python、pcbnew
@@ -124,7 +143,9 @@ pcb-agent/
 │   ├── check_netlist.py     # 连接关系 JSON 结构校验
 │   ├── netlist_to_sch.py    # 连接关系 JSON -> KiCad 原理图
 │   ├── verify_sch.py        # 原理图对账（反导网表逐网络比对）
-│   └── revise.py            # 第 5 步：一句话改设计并重新生成
+│   ├── erc_report.py        # ERC 电气规则检查（结果翻译成人话）
+│   ├── revise.py            # 第 5 步：一句话改设计并重新生成
+│   └── md_to_docx.py        # 设计报告 Markdown -> Word
 ├── docs/
 │   ├── zero-to-week1.md     # 零基础完全手册（GitHub / 电路常识 / KiCad 手把手）
 │   ├── week1-checklist.md   # 第一周任务清单与验收标准
@@ -160,3 +181,24 @@ KiCad 8 **没有**官方 eeschema Python API（`pcbnew` 只管 PCB）。可行�
 
 **Q：控制台中文乱码。**
 用 Windows Terminal 或 VS Code 内置终端；CMD 里先执行 `chcp 65001`。
+
+## 生成之后怎么检查
+
+完整方法见 **[docs/how-to-check.md](docs/how-to-check.md)**，四层从省事到严格：
+
+```bash
+# 第 3 层：反导对账（最硬的证据，逐引脚比对）
+python scripts/verify_sch.py out/auto/Board_netlist.json out/auto/Board.kicad_sch
+
+# 第 4 层：ERC 电气规则检查（查"合理不合理"，结果分组成人话）
+python scripts/erc_report.py out/auto/Board.kicad_sch
+```
+
+> 对账通过只说明"图忠实于 JSON"，**不说明电路本身合理**。ERC 才能发现空脚、
+> 电源未驱动这类问题——两者都要看。
+
+## 界面预览
+
+![网页界面](docs/ui-preview.png)
+
+左侧输入需求、中间看五阶段实时日志、下方直接下载产物与预览 PDF。

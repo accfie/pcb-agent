@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PCB Agent · 一句话生成原理图</title>
+<style>
+  :root{
+    --bg:#f5f7fa; --panel:#ffffff; --line:#e3e8ef; --line-2:#eef2f7;
+    --text:#1a2230; --muted:#6b7787; --accent:#2563eb; --accent-2:#1d4ed8;
+    --ok:#0f9d58; --warn:#b45309; --bad:#d93025;
+    --mono:ui-monospace,SFMono-Regular,"Cascadia Mono",Consolas,"Courier New",monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:var(--bg); color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
+    font-size:14px; line-height:1.6; -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1080px;margin:0 auto;padding:28px 20px 60px}
+
+  /* 顶部 */
+  header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:22px}
+  .brand{display:flex;align-items:center;gap:12px}
+  .logo{
+    width:40px;height:40px;border-radius:10px;flex:none;
+    background:linear-gradient(135deg,#2563eb,#7c3aed);
+    display:grid;place-items:center;color:#fff;font-weight:700;font-size:17px;
+    box-shadow:0 4px 12px rgba(37,99,235,.25);
+  }
+  h1{font-size:19px;margin:0;font-weight:650;letter-spacing:.2px}
+  .sub{color:var(--muted);font-size:12.5px;margin-top:2px}
+  .chip{
+    display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;
+    background:#fff;border:1px solid var(--line);font-size:12px;color:var(--muted);white-space:nowrap;
+  }
+  .dot{width:7px;height:7px;border-radius:50%;background:#c0c8d4}
+  .dot.on{background:var(--ok);box-shadow:0 0 0 3px rgba(15,157,88,.12)}
+  .dot.bad{background:var(--bad);box-shadow:0 0 0 3px rgba(217,48,37,.12)}
+
+  /* 卡片 */
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin-bottom:16px;
+        box-shadow:0 1px 2px rgba(16,24,40,.04)}
+  .label{font-size:12px;color:var(--muted);font-weight:600;letter-spacing:.3px;margin-bottom:8px;text-transform:uppercase}
+
+  textarea{
+    width:100%;min-height:78px;resize:vertical;padding:13px 14px;border:1px solid var(--line);
+    border-radius:10px;font-family:inherit;font-size:14.5px;color:var(--text);background:#fff;
+    outline:none;transition:border-color .15s, box-shadow .15s;
+  }
+  textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(37,99,235,.1)}
+  textarea:disabled{background:#f8fafc;color:var(--muted)}
+
+  .examples{display:flex;flex-wrap:wrap;gap:8px;margin-top:11px}
+  .ex{
+    border:1px solid var(--line);background:#fff;color:#334155;border-radius:8px;
+    padding:6px 11px;font-size:12.5px;cursor:pointer;transition:all .14s;
+  }
+  .ex:hover{border-color:#c7d2fe;background:#f5f8ff;color:var(--accent-2)}
+
+  .row{display:flex;align-items:center;gap:12px;margin-top:14px}
+  button.primary{
+    background:var(--accent);color:#fff;border:none;border-radius:9px;padding:10px 20px;
+    font-size:14px;font-weight:600;cursor:pointer;transition:background .15s, transform .06s;
+    display:inline-flex;align-items:center;gap:8px;
+  }
+  button.primary:hover{background:var(--accent-2)}
+  button.primary:active{transform:translateY(1px)}
+  button.primary:disabled{background:#a9bce8;cursor:not-allowed}
+  button.ghost{
+    background:#fff;border:1px solid var(--line);border-radius:9px;padding:10px 16px;
+    font-size:13px;color:#475569;cursor:pointer;
+  }
+  button.ghost:hover{background:#f8fafc}
+  .hint{color:var(--muted);font-size:12.5px}
+
+  /* 进度 */
+  .steps{display:flex;align-items:center;gap:6px;margin:2px 0 4px;flex-wrap:wrap}
+  .step{display:flex;align-items:center;gap:7px;padding:5px 10px 5px 6px;border-radius:8px;color:#94a3b8;font-size:12.5px}
+  .step i{
+    width:19px;height:19px;border-radius:50%;border:1.5px solid #d5dce6;display:grid;place-items:center;
+    font-style:normal;font-size:11px;font-weight:600;color:#94a3b8;flex:none;background:#fff;
+  }
+  .step.active{color:var(--accent);background:#eff4ff}
+  .step.active i{border-color:var(--accent);color:var(--accent);animation:pulse 1.4s infinite}
+  .step.done{color:#0f766e}
+  .step.done i{border-color:#0f9d58;background:#0f9d58;color:#fff}
+  @keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(37,99,235,.35)}50%{box-shadow:0 0 0 5px rgba(37,99,235,0)}}
+
+  /* 日志 */
+  .log{
+    background:#fbfcfe;border:1px solid var(--line);border-radius:10px;padding:14px 16px;height:230px;overflow-y:auto;
+    font-family:var(--mono);font-size:12.5px;line-height:1.75;color:#334155;
+  }
+  .log div{white-space:pre-wrap;word-break:break-all}
+  .log .ok{color:#0b7a45}
+  .log .bad{color:#c0271b}
+  .log .warn{color:#a15c00}
+  .log .dim{color:#94a3b8}
+  .log .head{color:#1d4ed8;font-weight:600}
+  .log::-webkit-scrollbar{width:9px}
+  .log::-webkit-scrollbar-thumb{background:#d5dce6;border-radius:6px}
+  .log::-webkit-scrollbar-track{background:transparent}
+
+  /* 结果 */
+  .verdict{
+    display:flex;align-items:center;gap:12px;padding:14px 16px;border-radius:10px;
+    background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;font-weight:600;margin-bottom:16px;
+  }
+  .verdict.bad{background:#fef2f2;border-color:#fecaca;color:#991b1b}
+  .verdict .big{font-size:22px}
+  .verdict small{display:block;font-weight:400;color:#3f6b5c;margin-top:2px;font-size:12.5px}
+  .verdict.bad small{color:#a15252}
+
+  .files{display:grid;grid-template-columns:repeat(auto-fill,minmax(228px,1fr));gap:11px}
+  .file{
+    border:1px solid var(--line);border-radius:10px;padding:13px 14px;background:#fff;
+    display:flex;gap:11px;align-items:flex-start;text-decoration:none;color:inherit;
+    transition:border-color .14s, box-shadow .14s, transform .06s;
+  }
+  .file:hover{border-color:#bfd0f5;box-shadow:0 3px 10px rgba(37,99,235,.08);transform:translateY(-1px)}
+  .ficon{
+    width:34px;height:34px;border-radius:8px;flex:none;display:grid;place-items:center;
+    font-size:10.5px;font-weight:700;color:#fff;letter-spacing:.3px;
+  }
+  .ficon.pdf{background:#dc2626}
+  .ficon.kicad{background:#0284c7}
+  .ficon.md{background:#475569}
+  .ficon.csv{background:#059669}
+  .ficon.json{background:#d97706}
+  .ficon.file{background:#94a3b8}
+  .fname{font-weight:600;font-size:13px;word-break:break-all}
+  .fmeta{color:var(--muted);font-size:11.5px;margin-top:2px}
+
+  iframe.preview{width:100%;height:520px;border:1px solid var(--line);border-radius:10px;background:#fff;margin-top:14px}
+
+  .empty{color:var(--muted);text-align:center;padding:26px 10px;font-size:13px}
+  .err{margin-top:10px;padding:11px 14px;border-radius:9px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:13px}
+  footer{color:#9aa5b4;font-size:12px;text-align:center;margin-top:26px}
+  @media(max-width:640px){
+    .wrap{padding:18px 14px 40px}
+    iframe.preview{height:360px}
+    header{flex-direction:column;gap:10px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="brand">
+      <div class="logo">PCB</div>
+      <div>
+        <h1>一句话生成 KiCad 原理图</h1>
+        <div class="sub">需求 → BOM → 引脚级连接 → 原理图 → KiCad 反导对账</div>
+      </div>
+    </div>
+    <div class="chip" id="healthChip"><span class="dot" id="healthDot"></span><span id="healthText">检测环境…</span></div>
+  </header>
+
+  <div class="card">
+    <div class="label">你的需求</div>
+    <textarea id="req" placeholder="例如：帮我设计一块带 USB 转串口的 Arduino 最小系统板"></textarea>
+    <div class="examples" id="examples">
+      <button class="ex" data-q="帮我设计一块 Arduino 最小系统板">Arduino 最小系统</button>
+      <button class="ex" data-q="帮我设计一块带 USB 转串口的 Arduino 最小系统板">Arduino + CH340</button>
+      <button class="ex" data-q="帮我设计一块 555 定时器 LED 闪烁电路">555 闪烁灯</button>
+      <button class="ex" data-q="帮我设计一块 7805 稳压电源模块，输入 12V 输出 5V">7805 稳压电源</button>
+    </div>
+    <div class="row">
+      <button class="primary" id="runBtn">
+        <span id="runIcon">▶</span><span id="runText">开始生成</span>
+      </button>
+      <button class="ghost" id="resetBtn">清空</button>
+      <span class="hint" id="hint">约 30 秒，期间可看实时日志</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="label">流水线</div>
+    <div class="steps" id="steps">
+      <div class="step" data-i="1"><i>1</i>生成 BOM</div>
+      <div class="step" data-i="2"><i>2</i>生成连接关系</div>
+      <div class="step" data-i="3"><i>3</i>结构校验</div>
+      <div class="step" data-i="4"><i>4</i>生成原理图</div>
+      <div class="step" data-i="5"><i>5</i>反导对账</div>
+    </div>
+    <div class="log" id="log"><div class="dim">等待开始…</div></div>
+  </div>
+
+  <div class="card" id="resultCard" style="display:none">
+    <div class="label">结果</div>
+    <div id="verdictBox"></div>
+    <div class="files" id="files"></div>
+    <div id="previewBox"></div>
+  </div>
+
+  <footer>本地运行 · 模型调用走 .env 配置的接口 · 文件输出到 out/auto</footer>
+</div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const logEl = $("#log"), btn = $("#runBtn"), reqEl = $("#req");
+let polling = null, lastLineCount = 0, currentArtifacts = [], sawVerdict = null;
+
+// ---------- 环境检测 ----------
+fetch("/api/health").then(r => r.json()).then(d => {
+  $("#healthDot").className = "dot on";
+  $("#healthText").textContent = "服务正常";
+}).catch(() => {
+  $("#healthDot").className = "dot bad";
+  $("#healthText").textContent = "服务未响应";
+});
+
+// ---------- 示例 ----------
+$("#examples").addEventListener("click", (e) => {
+  const t = e.target.closest(".ex");
+  if (!t) return;
+  reqEl.value = t.dataset.q;
+  reqEl.focus();
+});
+
+// ---------- 开始 ----------
+btn.addEventListener("click", async () => {
+  const q = reqEl.value.trim();
+  if (!q) { reqEl.focus(); flashHint("请先写一句需求"); return; }
+  btn.disabled = true;
+  $("#runText").textContent = "生成中…";
+  $("#runIcon").textContent = "⋯";
+  $("#hint").textContent = "正在生成，请稍候";
+  $("#resultCard").style.display = "none";
+  logEl.innerHTML = "";
+  lastLineCount = 0;
+  sawVerdict = null;
+  setSteps(0);
+
+  try {
+    const r = await fetch("/api/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requirement: q })
+    });
+    const d = await r.json();
+    if (!r.ok) { throw new Error(d.error || "启动失败"); }
+    startPolling();
+  } catch (err) {
+    btn.disabled = false;
+    $("#runText").textContent = "开始生成";
+    $("#runIcon").textContent = "▶";
+    appendLog([{ t: String(err.message), cls: "bad" }]);
+    flashHint(String(err.message));
+  }
+});
+
+// ---------- 清空 ----------
+$("#resetBtn").addEventListener("click", async () => {
+  await fetch("/api/reset", { method: "POST" });
+  reqEl.value = "";
+  logEl.innerHTML = '<div class="dim">等待开始…</div>';
+  $("#resultCard").style.display = "none";
+  setSteps(0);
+  $("#hint").textContent = "约 30 秒，期间可看实时日志";
+});
+
+// ---------- 轮询 ----------
+function startPolling() {
+  clearInterval(polling);
+  polling = setInterval(tick, 700);
+  tick();
+}
+
+async function tick() {
+  let d;
+  try {
+    d = await (await fetch("/api/status")).json();
+  } catch { return; }
+
+  renderLog(d.lines || []);
+  updateSteps(d.lines || []);
+
+  if (d.state === "done" || d.state === "error") {
+    clearInterval(polling);
+    btn.disabled = false;
+    $("#runText").textContent = "再生成一次";
+    $("#runIcon").textContent = "▶";
+    $("#hint").textContent = "耗时 " + d.elapsed + " 秒";
+    if (d.state === "done") {
+      showResult(d);
+    } else {
+      $("#resultCard").style.display = "block";
+      $("#verdictBox").innerHTML =
+        '<div class="verdict bad"><span class="big">✕</span><div>生成失败<small>' +
+        escapeHtml(d.error || "请查看上面的日志") + "</small></div></div>";
+      $("#files").innerHTML = "";
+      $("#previewBox").innerHTML = "";
+    }
+  }
+}
+
+// ---------- 日志渲染 ----------
+function classify(line) {
+  if (/^[=\-]{6,}$/.test(line.trim())) return "dim";
+  if (/\[FAIL\]|失败|错误|Traceback|Error/.test(line)) return "bad";
+  if (/\[WARN\]|警告|回喂|重试/.test(line)) return "warn";
+  if (/\[OK\s*\]|一致|通过/.test(line)) return "ok";
+  if (/^\[\d\/5\]|需求：/.test(line)) return "head";
+  return "";
+}
+
+function appendLog(items) {
+  const atBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+  for (const it of items) {
+    const div = document.createElement("div");
+    if (it.cls) div.className = it.cls;
+    div.textContent = it.t;
+    logEl.appendChild(div);
+  }
+  if (atBottom) logEl.scrollTop = logEl.scrollHeight;
+}
+
+function renderLog(lines) {
+  if (lines.length === lastLineCount) return;
+  const fresh = lines.slice(lastLineCount);
+  lastLineCount = lines.length;
+  appendLog(fresh.map(t => ({ t, cls: classify(t) })));
+}
+
+// ---------- 进度 ----------
+function setSteps(current) {
+  document.querySelectorAll(".step").forEach(el => {
+    const i = +el.dataset.i;
+    el.classList.toggle("active", i === current);
+    el.classList.toggle("done", i < current);
+  });
+}
+
+function updateSteps(lines) {
+  let cur = 0, finished = false;
+  for (const l of lines) {
+    const m = l.match(/^\[(\d)\/5\]/);
+    if (m) cur = Math.max(cur, +m[1]);
+    if (/结论：全部一致/.test(l)) { finished = true; cur = 5; }
+  }
+  if (finished) { setSteps(6); }
+  else if (cur) { setSteps(cur); }
+}
+
+// ---------- 结果 ----------
+function fmtSize(n) {
+  if (n > 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " MB";
+  if (n > 1024) return Math.round(n / 1024) + " KB";
+  return n + " B";
+}
+
+const KIND_LABEL = { pdf: "PDF", kicad: "SCH", md: "MD", csv: "CSV", json: "JSON", net: "NET" };
+
+function showResult(d) {
+  const allOk = (d.lines || []).some(l => /结论：全部一致/.test(l));
+  const nets = (d.lines || []).filter(l => /^\s*\[OK\s*\]/.test(l)).length;
+
+  $("#resultCard").style.display = "block";
+  $("#verdictBox").innerHTML = allOk
+    ? '<div class="verdict"><span class="big">✓</span><div>全部一致 —— 连接关系已被 KiCad 反向验证<small>' +
+      nets + ' 个网络逐引脚比对通过 · 耗时 ' + d.elapsed + ' 秒</small></div></div>'
+    : '<div class="verdict bad"><span class="big">!</span><div>已生成文件，但对账未全部通过<small>请查看日志中的差异项</small></div></div>';
+
+  const files = d.artifacts || [];
+  $("#files").innerHTML = files.map(f =>
+    '<a class="file" href="' + f.url + '" target="_blank" rel="noopener">' +
+      '<div class="ficon ' + f.kind + '">' + (KIND_LABEL[f.kind] || "FILE") + '</div>' +
+      '<div><div class="fname">' + escapeHtml(f.name) + '</div>' +
+      '<div class="fmeta">' + fmtSize(f.size) + ' · 点击打开</div></div>' +
+    '</a>'
+  ).join("") || '<div class="empty">没有找到产物文件</div>';
+
+  const pdf = files.find(f => f.kind === "pdf");
+  $("#previewBox").innerHTML = pdf
+    ? '<div style="margin-top:16px">' +
+      '<div class="label" style="display:flex;justify-content:space-between;align-items:center">' +
+      '<span>原理图预览</span>' +
+      '<a href="' + pdf.url + '" target="_blank" rel="noopener" ' +
+      'style="font-size:12px;color:var(--accent);text-decoration:none;font-weight:500">在新窗口打开 ↗</a>' +
+      '</div>' +
+      '<iframe class="preview" src="' + pdf.url + '"></iframe></div>'
+    : "";
+
+  if (pdf) currentArtifacts = files;
+}
+
+// ---------- 小工具 ----------
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function flashHint(msg) {
+  $("#hint").textContent = msg;
+  setTimeout(() => { $("#hint").textContent = "约 30 秒，期间可看实时日志"; }, 2600);
+}
+
+// 页面打开时若已有运行中的任务，自动接上
+tick();
+</script>
+</body>
+</html>

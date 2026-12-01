@@ -63,7 +63,9 @@ def parse_kicad_netlist(path: Path) -> dict:
                         ref = sch_writer._unquote(c[1])
                     elif c[0] == "pin":
                         pin = sch_writer._unquote(c[1])
-            if ref and pin:
+            if ref and pin and not ref.startswith("#"):
+                # 以 # 开头的是虚拟符号（PWR_FLAG 等），不属于设计里的器件，
+                # 对账时忽略，否则每个电源网络都会"多出一个引脚"。
                 nodes.add((ref, pin))
         result[name] = nodes
     return result
