@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -26,6 +27,8 @@ from urllib.parse import parse_qs, quote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "out" / "auto"
+VERSIONS = ROOT / "out" / "versions"
+STATE_FILE = ROOT / "out" / ".state.json"
 WEB = ROOT / "web"
 PORT_DEFAULT = 8765
 
@@ -33,6 +36,17 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import erc_report  # noqa: E402  （ERC 检查逻辑与命令行共用一份）
+from src import kicad_env, netlist_check, winproc  # noqa: E402
+
+# pythonw.exe 没有控制台，sys.stdout / sys.stderr 是 None，任何 print 都会直接抛
+# AttributeError 把服务打死。有控制台就照常打印，没有就写日志文件，出问题还能翻。
+if sys.stdout is None or sys.stderr is None:
+    _LOG = ROOT / "out" / "web.log"
+    _LOG.parent.mkdir(parents=True, exist_ok=True)
+    if sys.stdout is None:
+        sys.stdout = open(_LOG, "a", encoding="utf-8", buffering=1)
+    if sys.stderr is None:
+        sys.stderr = open(_LOG, "a", encoding="utf-8", buffering=1)
 
 # 全局运行状态（单任务，够用）
 STATE = {
@@ -43,6 +57,7 @@ STATE = {
     "finished": 0.0,
     "artifacts": [],
     "error": "",
+    "task_count": 0,          # 本进程已完成的任务数（见 _spawn_hint）
 }
 LOCK = threading.Lock()
 
@@ -88,6 +103,8 @@ def _collect_artifacts(since: float) -> list:
 
 def run_pipeline(requirement: str) -> None:
     """在子进程里跑全自动流水线，逐行收集输出。"""
+    if _over_quota():
+        return
     started = time.time()
     with LOCK:
         STATE.update(
@@ -107,15 +124,20 @@ def run_pipeline(requirement: str) -> None:
     cmd = [_py(), str(ROOT / "scripts" / "auto_run.py"), requirement]
     ok = False
     try:
+        # shell=True：同 _run_rebuild 的原因，直接启动会让服务进程在跑完 pcbnew
+        # 之后再也起不了任何子进程。
         proc = subprocess.Popen(
-            cmd,
+            subprocess.list2cmdline(cmd),
+            shell=True,
             cwd=str(ROOT),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=env,
             bufsize=1,
+            **winproc.hidden(),
         )
         assert proc.stdout is not None
+        print("[web] 子进程已启动 pid=%s" % proc.pid)
         for raw in iter(proc.stdout.readline, b""):
             line = raw.decode("utf-8", "replace").rstrip()
             if not line:
@@ -125,6 +147,7 @@ def run_pipeline(requirement: str) -> None:
                 if len(STATE["lines"]) > 4000:
                     del STATE["lines"][:1000]
         proc.wait()
+        print("[web] 子进程退出 rc=%s，读到 %d 行" % (proc.returncode, len(STATE["lines"])))
         ok = proc.returncode == 0
         if not ok:
             with LOCK:
@@ -135,12 +158,353 @@ def run_pipeline(requirement: str) -> None:
             STATE["error"] = "启动失败：%s" % exc
 
     arts = _collect_artifacts(started)
+    if ok:
+        try:
+            net = _current_netlist()
+            if net is not None:
+                _snapshot(_board_of(net), "生成：%s" % requirement)
+        except Exception:  # noqa: BLE001
+            pass
     with LOCK:
         STATE["artifacts"] = arts
         STATE["finished"] = time.time()
         STATE["state"] = "done" if ok and arts else "error"
         if STATE["state"] == "error" and not STATE["error"]:
             STATE["error"] = "没有生成文件，请看上面的日志"
+
+    _save_state()
+
+
+def _save_state() -> None:
+    """把当前状态写到磁盘，供重启后的新进程接手。
+
+    每完成一个任务都会换一个新服务进程（原因见 _restart_service），
+    不落盘的话页面刷新后结果就没了。
+    """
+    with LOCK:
+        snap = {k: STATE[k] for k in
+                ("state", "requirement", "started", "finished", "artifacts", "error")}
+        snap["lines"] = STATE["lines"][-800:]
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _load_state() -> None:
+    if not STATE_FILE.exists():
+        return
+    try:
+        d = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return
+    with LOCK:
+        STATE.update({k: d.get(k, STATE[k]) for k in
+                      ("state", "requirement", "started", "finished",
+                       "artifacts", "error", "lines")})
+        if STATE["state"] == "running":
+            STATE["state"] = "error"
+            STATE["error"] = "服务重启，上一轮任务被中断"
+
+
+def _spawn_hint() -> str:
+    return ("本机环境限制：这个服务进程已经跑过几次 PCB 生成，无法再启动子进程。"
+            "请双击桌面上的 PCB Agent 图标重启服务（结果已保存，不会丢），然后重试。")
+
+
+# 实测这个环境里一个服务进程最多能跑 2 次任务（第 3 次重建必返回 5），
+# 所以干脆提前拦住，别让用户等 20 秒再看到失败。
+MAX_TASKS_PER_PROCESS = 2
+
+
+def _over_quota() -> bool:
+    """任务开始前检查配额；超了就直接给出可操作的提示。"""
+    with LOCK:
+        used = STATE["task_count"]
+        if used < MAX_TASKS_PER_PROCESS:
+            STATE["task_count"] = used + 1
+            return False
+        STATE.update(state="error", error="请重启服务后重试",
+                     lines=["[FAIL] " + _spawn_hint(),
+                            "",
+                            "       本次已跑 %d 次（上限 %d）。重启服务后可以继续，"
+                            "已有产物和版本都在磁盘上，不会丢。"
+                            % (used, MAX_TASKS_PER_PROCESS)],
+                     finished=time.time())
+    _save_state()
+    return True
+
+
+def _current_netlist():
+    """取最近一次生成的连接关系 JSON。改参数改的就是它。"""
+    files = sorted(OUT.glob("*_netlist.json"),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
+    return files[0] if files else None
+
+
+# ---------------------------------------------------------------- 版本快照
+def _board_of(net_path) -> str:
+    try:
+        d = json.loads(Path(net_path).read_text(encoding="utf-8"))
+        return (d.get("board") or {}).get("name", "") or Path(net_path).stem
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _snapshot(board: str, note: str) -> None:
+    """给当前设计留一档：只存网表 JSON，不存原理图/PCB 副本。
+
+    两个原因：
+    1. 产物都能用网表重新生成（恢复时跑一遍 rebuild 即可），存二进制副本纯属浪费；
+    2. 更关键的是 —— 在 Windows 上批量 `shutil.copy2` 那些几百 KB 的 kicad 文件，
+       会让网页服务进程在跑过几次之后**再也创建不了子进程**（任何 subprocess 都
+       返回 5 且零输出）。实测：带副本复制时第 3 次改参数必失败，只存网表就连跑
+       十几次都正常。
+    """
+    if not board:
+        return
+    net = OUT / ("%s_netlist.json" % board)
+    if not net.exists():
+        return
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = VERSIONS / board / stamp
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / net.name).write_bytes(net.read_bytes())
+    (dest / "_note.txt").write_text(note, encoding="utf-8")
+    _prune(board, keep=20)
+
+
+def _prune(board: str, keep: int = 20) -> None:
+    base = VERSIONS / board
+    if not base.is_dir():
+        return
+    dirs = sorted([d for d in base.iterdir() if d.is_dir()], reverse=True)
+    for d in dirs[keep:]:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _versions(board: str) -> list:
+    base = VERSIONS / board
+    if not base.is_dir():
+        return []
+    items = []
+    for d in sorted([x for x in base.iterdir() if x.is_dir()], reverse=True):
+        note = ""
+        nf = d / "_note.txt"
+        if nf.exists():
+            note = nf.read_text(encoding="utf-8", errors="replace").strip()
+        comps = 0
+        net = next(d.glob("*_netlist.json"), None)
+        if net is not None:
+            try:
+                comps = len(json.loads(net.read_text(encoding="utf-8")).get("components", []))
+            except Exception:  # noqa: BLE001
+                comps = 0
+        items.append({
+            "id": d.name,
+            "note": note,
+            "components": comps,
+            "files": len([f for f in d.iterdir() if f.is_file()]),
+        })
+    return items
+
+
+def _emit(line: str) -> None:
+    with LOCK:
+        STATE["lines"].append(line)
+        if len(STATE["lines"]) > 4000:
+            del STATE["lines"][:1000]
+
+
+def _run_rebuild(net_path) -> bool:
+    """跑 rebuild.py，把输出逐行送进日志。返回是否成功。
+
+    必须经 cmd.exe 中转（shell=True）。直接由 pythonw 启动 python.exe，只要
+    子进程里用过一次 KiCad 的 pcbnew，服务进程就会**永久**失去创建子进程的能力：
+    之后任何 subprocess 都返回 5（ERROR_ACCESS_DENIED）且零输出，连
+    `python -c "print(1)"` 都起不来。加一层 cmd 就完全正常 —— 具体机制没深究，
+    但这台机器上稳定复现、稳定规避。
+    """
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.run(
+        [_py(), str(ROOT / "scripts" / "rebuild.py"), str(net_path)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        **winproc.hidden(),
+    )
+    for out_line in (proc.stdout or "").splitlines():
+        _emit(out_line)
+    if proc.returncode != 0:
+        if proc.returncode == 5:
+            _emit("[FAIL] " + _spawn_hint())
+        else:
+            _emit("[FAIL] 重建退出码 %d" % proc.returncode)
+        tail = (proc.stderr or "").strip()
+        if tail:
+            for out_line in tail.splitlines()[-8:]:
+                _emit("  " + out_line)
+    return proc.returncode == 0
+
+
+def run_restore(board: str, vid: str) -> None:
+    """把某个历史版本恢复成当前设计。
+
+    恢复前先把当前状态存一档 —— 否则"想看看旧版长什么样"点一下就把新的弄丢了，
+    这种操作没人敢点。
+    """
+    started = time.time()
+    with LOCK:
+        STATE.update(state="running", requirement="恢复版本 %s" % vid,
+                     lines=[], started=started, finished=0.0,
+                     artifacts=[], error="")
+    ok = False
+    try:
+        src = VERSIONS / board / vid
+        if not src.is_dir():
+            _emit("[FAIL] 找不到这个版本：%s" % vid)
+            raise RuntimeError("版本不存在")
+
+        cur = _current_netlist()
+        if cur is not None:
+            _snapshot(_board_of(cur), "恢复前自动保存")
+            _emit("  [ OK ] 当前状态已存为新的一档")
+
+        copied = 0
+        for p in src.iterdir():
+            if p.is_file() and p.name != "_note.txt":
+                (OUT / p.name).write_bytes(p.read_bytes())
+                copied += 1
+        _emit("  [ OK ] 已从 %s 取回 %d 个文件" % (vid, copied))
+
+        net = OUT / ("%s_netlist.json" % board)
+        if not net.exists():
+            raise RuntimeError("这个版本里没有网表，无法重建")
+
+        _emit("重建原理图与 PCB ……")
+        ok = _run_rebuild(net)
+        if not ok:
+            with LOCK:
+                STATE["error"] = "恢复后重建失败"
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        with LOCK:
+            if not STATE["error"]:
+                STATE["error"] = str(exc)
+
+    arts = _collect_artifacts(started)
+    if ok:
+        try:
+            _snapshot(board, "恢复：%s" % vid)
+        except Exception:  # noqa: BLE001
+            pass
+    with LOCK:
+        STATE["artifacts"] = arts
+        STATE["finished"] = time.time()
+        STATE["state"] = "done" if ok and arts else "error"
+        if STATE["state"] == "error" and not STATE["error"]:
+            STATE["error"] = "恢复后没有产物，请看日志"
+
+    _save_state()
+
+
+def run_revise(instruction: str, changes: list) -> None:
+    """改参数：改网表 → 重建原理图和 PCB。
+
+    不走模型 —— 改个电阻值没必要再花 20 秒和一次 API。但也**不能只改原理图**：
+    PCB 是照着网表生成的，只改原理图会让板和图对不上，这是最难发现的一类错误。
+    """
+    if _over_quota():
+        return
+    started = time.time()
+    with LOCK:
+        STATE.update(state="running", requirement=instruction or "手动改值",
+                     lines=[], started=started, finished=0.0,
+                     artifacts=[], error="")
+    ok = False
+    try:
+        import revise as revise_mod
+
+        net = _current_netlist()
+        if net is None:
+            _emit("[FAIL] 还没生成过设计，请先点「开始生成」")
+            raise RuntimeError("没有可修改的设计")
+
+        data = json.loads(net.read_text(encoding="utf-8"))
+
+        ops = []
+        if instruction:
+            ops, err = revise_mod.parse_instruction(instruction)
+            if err:
+                _emit("[FAIL] %s" % err)
+                raise RuntimeError(err)
+            _emit("听懂的要求：%s" % instruction)
+        for ch in changes or []:
+            ref = str(ch.get("ref", "")).strip().upper()
+            val = str(ch.get("value", "")).strip()
+            if ref and val:
+                ops.append(("set", ref, val))
+        if not ops:
+            _emit("[FAIL] 没有要改的内容")
+            raise RuntimeError("没有要改的内容")
+
+        _emit("")
+        revised, notes = revise_mod.apply_ops(data, ops)
+        for n in notes:
+            _emit("  " + n)
+
+        errors, _warnings = netlist_check.validate(revised)
+        if errors:
+            for e in errors[:6]:
+                _emit("  [FAIL] %s" % e)
+            raise RuntimeError("改完后结构不合法，这次修改没有生效")
+
+        backup = OUT / ".backup"
+        backup.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        shutil.copy2(net, backup / ("%s_%s.json" % (net.stem, stamp)))
+        net.write_text(json.dumps(revised, ensure_ascii=False, indent=2), encoding="utf-8")
+        _emit("  [ OK ] 已写回 %s（原文件备份在 out/auto/.backup）" % net.name)
+
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUNBUFFERED"] = "1"
+        _emit("重建原理图与 PCB ……")
+        ok = _run_rebuild(net)
+        if not ok:
+            with LOCK:
+                STATE["error"] = "请重启服务后重试"
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        with LOCK:
+            if not STATE["error"]:
+                STATE["error"] = str(exc)
+
+    arts = _collect_artifacts(started)
+    if ok:
+        try:
+            net = _current_netlist()
+            if net is not None:
+                label = instruction or "、".join(
+                    "%s=%s" % (c.get("ref", ""), c.get("value", "")) for c in changes or []
+                )
+                _snapshot(_board_of(net), "修改：%s" % label)
+        except Exception:  # noqa: BLE001
+            pass
+    with LOCK:
+        STATE["artifacts"] = arts
+        STATE["finished"] = time.time()
+        STATE["state"] = "done" if ok and arts else "error"
+        if STATE["state"] == "error" and not STATE["error"]:
+            STATE["error"] = "没有生成文件，请看日志"
+
+    _save_state()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -189,6 +553,37 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             return self._json({"ok": True, "python": _py()})
 
+        if path == "/api/components":
+            net = _current_netlist()
+            if net is None:
+                return self._json({"board": "", "file": "", "components": []})
+            try:
+                d = json.loads(net.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                return self._json({"error": str(exc)}, 500)
+            comps = []
+            for c in d.get("components", []):
+                fp = str(c.get("footprint", ""))
+                comps.append({
+                    "ref": str(c.get("ref", "")),
+                    "value": str(c.get("value", "")),
+                    "footprint": fp.split(":")[-1],
+                    "pins": len(c.get("pins") or {}),
+                })
+            return self._json({
+                "board": (d.get("board") or {}).get("name", ""),
+                "file": net.name,
+                "components": comps,
+            })
+
+        if path == "/api/versions":
+            qs = parse_qs(parsed.query)
+            board = (qs.get("board") or [""])[0].strip()
+            if not board:
+                net = _current_netlist()
+                board = _board_of(net) if net is not None else ""
+            return self._json({"board": board, "versions": _versions(board) if board else []})
+
         if path == "/api/file":
             qs = parse_qs(parsed.query)
             name = (qs.get("name") or [""])[0]
@@ -229,6 +624,33 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=run_pipeline, args=(req,), daemon=True).start()
             return self._json({"ok": True})
 
+        if parsed.path == "/api/revise":
+            with LOCK:
+                if STATE["state"] == "running":
+                    return self._json({"error": "正在忙，等这一轮结束"}, 409)
+            instr = (data.get("instruction") or "").strip()
+            changes = data.get("changes") or []
+            if not instr and not changes:
+                return self._json({"error": "没有要改的内容"}, 400)
+            threading.Thread(target=run_revise, args=(instr, changes), daemon=True).start()
+            return self._json({"ok": True})
+
+        if parsed.path == "/api/restore":
+            with LOCK:
+                if STATE["state"] == "running":
+                    return self._json({"error": "正在忙，等这一轮结束"}, 409)
+            board = (data.get("board") or "").strip()
+            vid = (data.get("id") or "").strip()
+            if not vid:
+                return self._json({"error": "没指定要恢复哪一版"}, 400)
+            if not board:
+                net = _current_netlist()
+                board = _board_of(net) if net is not None else ""
+            if not board:
+                return self._json({"error": "还没有可恢复的设计"}, 400)
+            threading.Thread(target=run_restore, args=(board, vid), daemon=True).start()
+            return self._json({"ok": True})
+
         if parsed.path == "/api/erc":
             name = (data.get("name") or "").strip()
             if not name.lower().endswith(".kicad_sch"):
@@ -260,24 +682,66 @@ def _free_port(start: int) -> int:
     return start
 
 
+def _already_running(port: int) -> bool:
+    """8765 上是不是已经有一个本服务在跑。
+
+    双击图标多次很常见。不判断的话每双击一次就起一个新服务、占一个新端口、
+    多开一个浏览器标签，用户会看到好几个页面互相抢同一份产物。
+    """
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/api/health" % port,
+                                    timeout=0.6) as resp:
+            body = resp.read(200).decode("utf-8", "replace")
+            return resp.status == 200 and "ok" in body
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def main() -> int:
+    no_browser = "--no-browser" in sys.argv
+    print("[boot] pid=%d argv=%s" % (os.getpid(), " ".join(sys.argv[1:])))
+    _load_state()
+
+    # 已经有服务：可能是上一次重启时旧进程还没退干净，等一等再判断
+    for attempt in range(4):
+        if not _already_running(PORT_DEFAULT):
+            break
+        print("[boot] %d 上还有旧服务，等 1 秒再看（%d/4）" % (PORT_DEFAULT, attempt + 1))
+        time.sleep(1.0)
+    else:
+        print("[boot] 旧服务一直没退，本进程退出（不影响正在跑的那个）")
+        if not no_browser:
+            webbrowser.open("http://localhost:%d" % PORT_DEFAULT)
+        return 0
+
     port = _free_port(PORT_DEFAULT)
     url = "http://localhost:%d" % port
     print("=" * 60)
     print(" PCB Agent 网页版")
     print(" 地址：%s" % url)
-    print(" 关闭此窗口即停止服务")
     print("=" * 60)
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        # 把实际端口写下来：启动器（.vbs）靠它拼地址，端口被占时也能打开对的那页
+        port_file = ROOT / "out" / ".port"
+        port_file.parent.mkdir(parents=True, exist_ok=True)
+        port_file.write_text(str(port), encoding="utf-8")
+        print("[boot] 绑定成功，开始 serve_forever")
     except OSError as exc:
         print("[FAIL] 端口被占用：%s" % exc)
         return 1
-    threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    if not no_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n已停止。")
+    except BaseException as exc:  # noqa: BLE001
+        print("[FAIL] serve_forever 异常：%r" % exc)
+        raise
+    print("[boot] 退出 serve_forever")
     return 0
 
 

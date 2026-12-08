@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import mvp  # noqa: E402
-from src import kicad_env, llm, netlist_check, sch_writer, settings  # noqa: E402
+from src import fp_fix, kicad_env, llm, netlist_check, sch_writer, settings, winproc  # noqa: E402
 
 OUT = ROOT / "out" / "auto"
 
@@ -110,6 +110,20 @@ def main() -> int:
     else:
         print("符号检查：全部命中 KiCad 库")
 
+    # 引脚覆盖检查：符号的真实引脚数少于 JSON 用到的引脚数时，换符号或摘引脚。
+    # 结构校验只对照 JSON 自己写的 pins 表，查不出「符号根本没这个脚」。
+    try:
+        pin_fixes = sch_writer.reconcile_pins(netlist)
+    except RuntimeError as exc:
+        pin_fixes = []
+        print("引脚检查：[跳过] %s" % exc)
+    for f in pin_fixes:
+        print("  " + f)
+
+    # 封装名纠错：料号写错会导致整颗器件在 PCB 上消失（原理图有、板子上没有）
+    for f in fp_fix.fix_footprints(netlist):
+        print("  " + f)
+
     paths = mvp.write_outputs(OUT, args.requirement, bom, result)
 
     if result["errors"]:
@@ -136,6 +150,7 @@ def main() -> int:
         subprocess.run(
             [str(cli), "sch", "export", "pdf", "--output", str(pdf), str(sch_path)],
             capture_output=True,
+            **winproc.no_window(),
         )
         if pdf.exists():
             print("  [ OK ] %s" % pdf.name)
@@ -155,6 +170,7 @@ def main() -> int:
         encoding="utf-8",
         errors="replace",
         cwd=str(ROOT),
+        **winproc.no_window(),
     )
     if proc.stdout:
         print(proc.stdout.rstrip())
@@ -172,6 +188,7 @@ def main() -> int:
             encoding="utf-8",
             errors="replace",
             cwd=str(ROOT),
+            **winproc.no_window(),
         )
         if pcb_path.exists():
             print("  [ OK ] %s" % pcb_path.name)
@@ -181,6 +198,7 @@ def main() -> int:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                **winproc.no_window(),
             )
             m = re.search(r"发现 (\d+) 条违规项", drc.stdout or "")
             u = re.search(r"发现 (\d+) 个未连接", drc.stdout or "")

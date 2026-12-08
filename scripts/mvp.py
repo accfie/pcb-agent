@@ -53,7 +53,10 @@ NET_SYSTEM = """你是资深硬件工程师，要把 BOM 展开成引脚级连�
 - 网络名用大写英文：VCC / GND / RESET / XTAL1 / XTAL2 / 自定义信号名
 - 不要编造 BOM 里不存在的位号
 - symbol 字段必须是 KiCad 官方库里的真实名字（库名:符号名），不要写芯片型号
-- 如果某个器件带了 available_pins 字段，只能使用其中列出的引脚编号"""
+- 如果某个器件带了 available_pins 字段，只能使用其中列出的引脚编号
+- symbol 的引脚数必须**覆盖**你要连的所有脚。例：DC 电源座封装有 3 个焊盘
+  （第 3 脚是插头检测），配 Connector:Barrel_Jack（只有 2 脚）就会少一个脚，
+  必须用 Connector:Barrel_Jack_Switch"""
 
 
 def enrich_bom_with_pins(bom: dict) -> dict:

@@ -32,12 +32,51 @@ VALUE_RE = re.compile(
 )
 DROP_RE = re.compile(r"(删除|去掉|移除|不要)\s*(?:器件|元件)?\s*", re.I)
 
+# "R1 换成 20k，C2 换成 47nF" —— 一句话里改好几个不同的值。
+# 只认"位号紧跟改成"这种紧邻关系，避免把 "C1 和 C2 换成 18pF" 里的 C1 误配。
+PAIR_RE = re.compile(
+    r"(SW\d+|[RCUYDJ]\d+)\s*(?:和|与|、)?\s*(?:都|一起)?\s*(?:换|改)成?\s*"
+    r"([0-9]+(?:\.[0-9]+)?\s*[a-zA-ZµμΩ]*)",
+    re.I,
+)
+
+# 按器件类型批量改："把电容换成 100nF"。课程要求里就是这个例子，
+# 用户也确实不会记得 C1/C2/C3 分别是哪一颗。
+TYPE_PREFIX = [
+    ("发光二极管", "D"),
+    ("二极管", "D"),
+    ("电容", "C"),
+    ("电阻", "R"),
+    ("晶振", "Y"),
+    ("按键", "SW"),
+    ("开关", "SW"),
+    ("连接器", "J"),
+    ("接口", "J"),
+    ("芯片", "U"),
+]
+
 
 def parse_instruction(text: str) -> tuple:
-    """把一句话解析成 (操作列表, 错误说明)。操作形如 ('set', 'C1', '18pF') / ('drop','C5',None)。"""
+    """把一句话解析成 (操作列表, 错误说明)。
+
+    支持四种说法：
+        把 C1 和 C2 换成 18pF        -> 两个都改成 18pF
+        把 R1 换成 20k，C2 换成 47nF -> 分别改
+        把电容换成 100nF             -> 板上所有 C* 一起改
+        删除 C5                      -> 删件
+    """
     ops = []
     refs = [r.upper() for r in REF_RE.findall(text)]
+    upper = text.upper()
+
     if not refs:
+        # 没写位号，看看是不是按类型说的
+        for word, prefix in TYPE_PREFIX:
+            if word in text or (prefix in ("D", "U", "J") and word.upper() in upper):
+                m = VALUE_RE.search(text)
+                if not m:
+                    return [], "知道要改%s，但没说要改成什么值。" % word
+                return [("set_type", prefix, re.sub(r"\s+", "", m.group(1)))], ""
         return [], "没听懂要改哪个器件。请写成「把 C1 换成 18pF」或「删除 C5」。"
 
     is_drop = bool(DROP_RE.search(text))
@@ -46,16 +85,28 @@ def parse_instruction(text: str) -> tuple:
             ops.append(("drop", r, None))
         return ops, ""
 
-    m = VALUE_RE.search(text)
-    if not m:
-        return [], "找到了器件 %s，但没听懂要改成什么值。请写成「把 %s 换成 18pF」。" % (
-            "、".join(refs),
-            refs[0],
-        )
-    value = re.sub(r"\s+", "", m.group(1))
+    # 先找"位号 + 值"成对出现的部分
+    pairs = [(m.group(1).upper(), re.sub(r"\s+", "", m.group(2)))
+             for m in PAIR_RE.finditer(text)]
+    if not pairs:
+        m = VALUE_RE.search(text)
+        if not m:
+            return [], "找到了器件 %s，但没听懂要改成什么值。请写成「把 %s 换成 18pF」。" % (
+                "、".join(refs),
+                refs[0],
+            )
+        value = re.sub(r"\s+", "", m.group(1))
+        return [("set", r, value) for r in refs], ""
+
+    # 成对的部分各自用自己的值；没被配上的位号（"C1 和 C2 换成 18pF" 里的 C1）
+    # 跟随最后一个值。同一个位号出现多次时，后面的覆盖前面的。
+    merged = {}
+    for ref, value in pairs:
+        merged[ref] = value
+    last_value = pairs[-1][1]
     for r in refs:
-        ops.append(("set", r, value))
-    return ops, ""
+        merged.setdefault(r, last_value)
+    return [("set", r, v) for r, v in merged.items()], ""
 
 
 def apply_ops(netlist: dict, ops: list) -> tuple:
@@ -65,6 +116,25 @@ def apply_ops(netlist: dict, ops: list) -> tuple:
     by_ref = {c["ref"].upper(): c for c in data["components"]}
 
     for kind, ref, value in ops:
+        # 按类型批量改：这里的 ref 是位号前缀（C/R/D…），不是具体位号，
+        # 所以必须在"查这个位号存不存在"之前处理。
+        if kind == "set_type":
+            prefix, new_value = ref, value
+            targets = [c for c in data["components"]
+                       if str(c.get("ref", "")).upper().startswith(prefix)]
+            if not targets:
+                changes.append("[跳过] 板上没有 %s 类元件" % prefix)
+                continue
+            for c in targets:
+                old = c.get("value", "")
+                if old == new_value:
+                    changes.append("[不变] %s 本来就是 %s" % (c["ref"], new_value))
+                    continue
+                c["value"] = new_value
+                changes.append("[改值] %s：%s -> %s（按类型批量改）"
+                               % (c["ref"], old, new_value))
+            continue
+
         comp = by_ref.get(ref)
         if not comp:
             changes.append("[跳过] %s 不在这块板上" % ref)

@@ -170,6 +170,31 @@
     iframe.preview{height:360px}
     header{flex-direction:column;gap:10px}
   }
+
+  /* 参数微调 */
+  .tunerow{display:flex;gap:10px;margin-top:4px}
+  .tunerow input{
+    flex:1;border:1px solid var(--line);border-radius:9px;padding:10px 12px;
+    font:inherit;color:inherit;background:#fff;
+  }
+  .tunerow input:focus{outline:none;border-color:var(--accent)}
+  .parts{width:100%;border-collapse:collapse;margin-top:14px;font-size:13px}
+  .parts th{
+    text-align:left;color:var(--muted);font-weight:500;font-size:12px;
+    padding:7px 8px;border-bottom:1px solid var(--line);
+  }
+  .parts td{padding:5px 8px;border-bottom:1px solid var(--line-2)}
+  .parts td.ref{font-weight:600;white-space:nowrap}
+  .parts td.fp{color:var(--muted);font-size:12px}
+  .parts input{
+    width:100%;min-width:88px;border:1px solid transparent;border-radius:6px;
+    padding:6px 8px;font:inherit;color:inherit;background:#f7f9fc;
+  }
+  .parts input:focus{outline:none;border-color:var(--accent);background:#fff}
+  .parts input.dirty{background:#fff8e6;border-color:#f0b429}
+  .tunefoot{display:flex;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap}
+  .ghost.mini{padding:4px 10px;font-size:12px;border-radius:6px;white-space:nowrap}
+  .parts td.ver-time{font-variant-numeric:tabular-nums;white-space:nowrap;font-size:12px}
 </style>
 </head>
 <body>
@@ -226,10 +251,40 @@
     </div>
     <div id="ercBox"></div>
     <div class="files" id="files"></div>
+  </div>
+
+  <div class="card" id="tuneCard" style="display:none">
+    <div class="label">微调参数<span style="font-weight:400;color:var(--muted);font-size:12px;margin-left:8px">改完不用重新问模型，原理图和 PCB 一起重建</span></div>
+    <div class="tunerow">
+      <input id="tuneInstr" placeholder="也可以直接说：把 R1 换成 20k，或 删除 C3">
+      <button class="ghost" id="tuneApply">应用修改</button>
+    </div>
+    <table class="parts" id="partsTable">
+      <thead><tr><th style="width:70px">位号</th><th style="width:150px">值</th><th>封装</th><th style="width:60px">引脚</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div class="tunefoot">
+      <span class="hint" id="tuneHint">直接改上面的值，或写一句话；黄色底表示改过还没应用</span>
+    </div>
+  </div>
+
+  <div class="card" id="verCard" style="display:none">
+    <div class="label">历史版本<span style="font-weight:400;color:var(--muted);font-size:12px;margin-left:8px">每次生成、改参数、恢复都自动留一档，保留最近 20 份</span></div>
+    <table class="parts" id="verTable">
+      <thead><tr><th style="width:130px">时间</th><th>说明</th><th style="width:56px">元件</th><th style="width:80px"></th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div class="tunefoot">
+      <span class="hint">恢复到旧版之前，当前状态也会先存一档，不会丢</span>
+    </div>
+  </div>
+
+  <div class="card" id="previewCard" style="display:none">
     <div id="previewBox"></div>
   </div>
 
-  <footer>本地运行 · 模型调用走 .env 配置的接口 · 文件输出到 out/auto</footer>
+  <footer>本地运行 · 模型调用走 .env 配置的接口 · 文件输出到 out/auto<br>
+    服务在后台常驻，关掉这个页面不会停止；再次双击桌面图标即可重新打开</footer>
 </div>
 
 <script>
@@ -315,9 +370,12 @@ async function tick() {
   if (d.state === "done" || d.state === "error") {
     clearInterval(polling);
     btn.disabled = false;
+    $("#tuneApply").disabled = false;
     $("#runText").textContent = "再生成一次";
     $("#runIcon").textContent = "▶";
-    $("#hint").textContent = "耗时 " + d.elapsed + " 秒";
+    $("#hint").textContent = d.state === "done"
+      ? "耗时 " + d.elapsed + " 秒"
+      : (d.error || "生成失败，请看日志");
     if (d.state === "done") {
       setSteps(7);  // 全部完成：6 步都变绿
       showResult(d);
@@ -328,6 +386,7 @@ async function tick() {
         escapeHtml(d.error || "请查看上面的日志") + "</small></div></div>";
       $("#files").innerHTML = "";
       $("#previewBox").innerHTML = "";
+      $("#previewCard").style.display = "none";
     }
   }
 }
@@ -409,6 +468,7 @@ function showResult(d) {
   ).join("") || '<div class="empty">没有找到产物文件</div>';
 
   const pdf = files.find(f => f.kind === "pdf");
+  $("#previewCard").style.display = pdf ? "block" : "none";
   $("#previewBox").innerHTML = pdf
     ? '<div style="margin-top:16px">' +
       '<div class="label" style="display:flex;justify-content:space-between;align-items:center">' +
@@ -428,7 +488,114 @@ function showResult(d) {
   $("#ercHint").textContent = currentSch
     ? "查空脚、电源未驱动、标签悬空等电气问题"
     : "本次没有生成原理图，无法检查";
+
+  loadParts();
+  loadVersions();
 }
+
+// ---------- 历史版本 ----------
+function fmtStamp(id) {
+  const m = id.match(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/);
+  return m ? (m[1] + "-" + m[2] + "-" + m[3] + " " + m[4] + ":" + m[5]) : id;
+}
+
+async function loadVersions() {
+  let d;
+  try { d = await (await fetch("/api/versions")).json(); } catch { return; }
+  const vs = d.versions || [];
+  const tb = $("#verTable tbody");
+  if (!vs.length) { $("#verCard").style.display = "none"; return; }
+  $("#verCard").style.display = "block";
+  tb.innerHTML = vs.map((v, i) =>
+    '<tr><td class="ver-time">' + escapeHtml(fmtStamp(v.id)) + '</td>' +
+    '<td>' + escapeHtml(v.note || "—") + '</td>' +
+    '<td class="fp">' + v.components + '</td>' +
+    '<td><button class="ghost mini" data-id="' + escapeHtml(v.id) + '"' +
+    (i === 0 ? ' disabled title="这就是当前版本"' : '') + '>' +
+    (i === 0 ? "当前" : "恢复") + '</button></td></tr>'
+  ).join("");
+  tb.querySelectorAll("button[data-id]").forEach(b => {
+    if (!b.disabled) b.addEventListener("click", () => restoreVersion(b.dataset.id));
+  });
+}
+
+async function restoreVersion(id) {
+  if (!confirm("恢复到 " + fmtStamp(id) + " 这一版？\n当前状态会先自动存档，不会丢。")) return;
+  $("#resultCard").style.display = "none";
+  logEl.innerHTML = "";
+  lastLineCount = 0;
+  sawVerdict = null;
+  setSteps(3);
+  try {
+    const r = await fetch("/api/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "恢复失败");
+    startPolling();
+  } catch (err) {
+    appendLog([{ t: String(err.message), cls: "bad" }]);
+    flashHint(String(err.message));
+  }
+}
+
+// ---------- 参数微调 ----------
+async function loadParts() {
+  let d;
+  try { d = await (await fetch("/api/components")).json(); } catch { return; }
+  const comps = d.components || [];
+  const tb = $("#partsTable tbody");
+  if (!comps.length) { $("#tuneCard").style.display = "none"; return; }
+  $("#tuneCard").style.display = "block";
+  tb.innerHTML = comps.map(c =>
+    '<tr><td class="ref">' + escapeHtml(c.ref) + '</td>' +
+    '<td><input data-ref="' + escapeHtml(c.ref) + '" data-orig="' + escapeHtml(c.value) +
+    '" value="' + escapeHtml(c.value) + '"></td>' +
+    '<td class="fp">' + escapeHtml(c.footprint) + '</td>' +
+    '<td class="fp">' + c.pins + '</td></tr>'
+  ).join("");
+  tb.querySelectorAll("input").forEach(inp => {
+    inp.addEventListener("input", () => {
+      inp.classList.toggle("dirty", inp.value.trim() !== inp.dataset.orig);
+    });
+  });
+  $("#tuneHint").textContent =
+    "当前：" + (d.board || "未命名") + " · " + comps.length +
+    " 个元件；改完点「应用修改」，原理图和 PCB 会一起重建";
+}
+
+$("#tuneApply").addEventListener("click", async () => {
+  const instr = $("#tuneInstr").value.trim();
+  const changes = [...document.querySelectorAll("#partsTable input")]
+    .filter(i => i.value.trim() && i.value.trim() !== i.dataset.orig)
+    .map(i => ({ ref: i.dataset.ref, value: i.value.trim() }));
+  if (!instr && !changes.length) { flashHint("没有改动"); return; }
+
+  $("#tuneApply").disabled = true;
+  $("#resultCard").style.display = "none";
+  logEl.innerHTML = "";
+  lastLineCount = 0;
+  sawVerdict = null;
+  setSteps(3);
+
+  try {
+    const r = await fetch("/api/revise", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instruction: instr, changes })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "启动失败");
+    $("#tuneInstr").value = "";
+    startPolling();
+  } catch (err) {
+    $("#tuneApply").disabled = false;
+    appendLog([{ t: String(err.message), cls: "bad" }]);
+    flashHint(String(err.message));
+  }
+});
 
 // ---------- ERC 电气检查 ----------
 $("#ercBtn").addEventListener("click", async () => {
@@ -499,6 +666,9 @@ function flashHint(msg) {
 
 // 页面打开时若已有运行中的任务，自动接上
 tick();
+// 上次生成的设计还在 out/auto 里，直接显示参数微调，不用重新生成一遍
+loadParts();
+loadVersions();
 </script>
 </body>
 </html>

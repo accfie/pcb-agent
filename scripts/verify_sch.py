@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from src import kicad_env, sch_writer  # noqa: E402
+from src import kicad_env, sch_writer, winproc  # noqa: E402
 
 
 def export_netlist(sch: Path, out: Path) -> tuple:
@@ -34,6 +34,7 @@ def export_netlist(sch: Path, out: Path) -> tuple:
             text=True,
             encoding="utf-8",
             errors="replace",
+            **winproc.no_window(),
         )
     except Exception as exc:  # noqa: BLE001
         return False, str(exc)

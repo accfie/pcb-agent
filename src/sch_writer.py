@@ -263,6 +263,100 @@ def fix_symbols(netlist: dict) -> List[str]:
     return notes
 
 
+def _pins_used_by_nets(netlist: dict) -> Dict[str, set]:
+    """收集每个位号在 nets 里实际被引用到的引脚号。"""
+    used: Dict[str, set] = {}
+    for net in netlist.get("nets", []):
+        for node in net.get("nodes", []):
+            used.setdefault(str(node.get("ref", "")), set()).add(str(node.get("pin", "")))
+    return used
+
+
+def _symbol_covering(lib: "SymbolLibrary", sid: str, want: set,
+                     max_probe: int = 15) -> Optional[str]:
+    """在同一个库里找"引脚能覆盖 want"且名字最像的符号。"""
+    import difflib
+
+    if ":" not in sid:
+        return None
+    lib_name, name = sid.split(":", 1)
+    candidates = [n for n in lib.names(lib_name) if n != name]
+    if not candidates:
+        return None
+    ranked = sorted(candidates,
+                    key=lambda n: -difflib.SequenceMatcher(None, name, n).ratio())
+    # 只探前若干个：名字最近的优先。上限略放宽，防止多选到几十脚的大家伙
+    # 把板子撑大（Barrel_Jack 2 脚 -> 需要 3 脚 -> Barrel_Jack_Switch 正好 3 脚）。
+    limit = len(want) + 3
+    for cand in ranked[:max_probe]:
+        full = "%s:%s" % (lib_name, cand)
+        pins = set(lib.pins(full))
+        if pins and want <= pins and len(pins) <= limit:
+            return full
+    return None
+
+
+def reconcile_pins(netlist: dict, max_probe: int = 15) -> List[str]:
+    """校验「JSON 用到的引脚」是否都在「符号的真实引脚集」里，不一致就修。
+
+    真实案例：BarrelJack_Horizontal 这个封装有 3 个焊盘（第 3 脚是插头检测
+    开关），而模型配的 Connector:Barrel_Jack 符号只有 2 个脚。JSON 里 J3.3
+    被塞进 GND，原理图上却没有这个脚 —— 对账少一个节点，PCB 上那片铜也
+    悬空（铺铜会把它当孤立焊盘）。结构校验发现不了，因为它只对照 JSON 自己
+    写的 pins 表，而那张表也是模型编的。
+
+    处理优先级：
+    1. 换符号：同库里有引脚集合能覆盖的，就换过去（保留所有连接，最优）；
+    2. 找不到：把不存在的引脚从网络里摘掉并明确报告，保证图与 JSON 自洽。
+    """
+    lib = library()
+    notes: List[str] = []
+    need = _pins_used_by_nets(netlist)
+
+    for comp in netlist.get("components", []):
+        ref = str(comp.get("ref", "?"))
+        sid = str(comp.get("symbol", "")).strip()
+        want = need.get(ref, set())
+        if not sid or not want:
+            continue
+        try:
+            have = set(lib.pins(sid))
+        except Exception:  # noqa: BLE001
+            continue
+        if not have:
+            continue
+        lacking = want - have
+        if not lacking:
+            continue
+
+        better = _symbol_covering(lib, sid, want, max_probe)
+        if better:
+            comp["symbol"] = better
+            notes.append(
+                "[修正] %s 的符号 %s 只有 %d 个脚，缺 %s；换成 %s（%d 个脚）"
+                % (ref, sid, len(have), "/".join(sorted(lacking)),
+                   better, len(lib.pins(better)))
+            )
+            continue
+
+        dropped = 0
+        for net in netlist.get("nets", []):
+            kept = []
+            for node in net.get("nodes", []):
+                if str(node.get("ref")) == ref and str(node.get("pin")) in lacking:
+                    dropped += 1
+                    continue
+                kept.append(node)
+            net["nodes"] = kept
+        pins = comp.get("pins") or {}
+        comp["pins"] = {k: v for k, v in pins.items() if str(k) not in lacking}
+        notes.append(
+            "[警告] %s 的符号 %s 没有引脚 %s，库里也找不到替代；已从网络里移除 %d 处"
+            % (ref, sid, "/".join(sorted(lacking)), dropped)
+        )
+    return notes
+
+
 # --------------------------------------------------------------- 生成原理图
 def _fmt(v: float) -> str:
     s = "%.4f" % v

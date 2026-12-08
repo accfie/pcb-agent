@@ -129,6 +129,8 @@ def bundled_python() -> Optional[Path]:
 def run(cmd: list, timeout: int = 30) -> tuple:
     """跑个子进程，返回 (returncode, stdout+stderr)。失败不抛异常。"""
     try:
+        from . import winproc
+
         proc = subprocess.run(
             [str(c) for c in cmd],
             capture_output=True,
@@ -136,6 +138,7 @@ def run(cmd: list, timeout: int = 30) -> tuple:
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            **winproc.no_window(),
         )
         return proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()
     except FileNotFoundError:

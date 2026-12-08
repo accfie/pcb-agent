@@ -21,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from src import kicad_env  # noqa: E402
+from src import kicad_env, winproc  # noqa: E402
 
 # 违规类型 -> (等级, 人话解释)
 EXPLAIN = {
@@ -81,6 +81,7 @@ def analyze(sch: Path) -> dict:
         text=True,
         encoding="utf-8",
         errors="replace",
+        **winproc.no_window(),
     )
     if not report.exists():
         return {"ok": False, "error": "ERC 没跑起来：%s" % (proc.stderr or proc.stdout)[:400]}

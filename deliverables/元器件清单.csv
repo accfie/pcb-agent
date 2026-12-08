@@ -1,18 +1,18 @@
 ﻿ref,value,footprint,quantity,purpose
 U1,ATmega328P-PU,Package_DIP:DIP-28_W7.62mm,1,主控MCU，运行Arduino固件
-U2,CH340G,Package_SO:SOIC-16_3.9x9.9mm_P1.27mm,1,USB转串口芯片，用于下载与调试
+U2,CH340G,Package_SO:SOIC-16_3.9x9.9mm_P1.27mm,1,USB转UART，用于程序下载与串口通信
 Y1,16MHz,Crystal:Crystal_HC49-U_Vertical,1,MCU主时钟晶振
 Y2,12MHz,Crystal:Crystal_HC49-U_Vertical,1,CH340G时钟晶振
 C1,22pF,Capacitor_THT:C_Disc_D5.0mm_W2.5mm_P5.00mm,2,Y1负载电容
 C2,22pF,Capacitor_THT:C_Disc_D5.0mm_W2.5mm_P5.00mm,2,Y2负载电容
 C3,100nF,Capacitor_THT:C_Disc_D5.0mm_W2.5mm_P5.00mm,3,MCU与CH340G电源去耦
-C4,10uF,Capacitor_THT:CP_Radial_D5.0mm_P2.00mm,2,电源滤波与复位延时
-R1,10kΩ,Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P7.62mm_Horizontal,1,复位上拉电阻
-R2,1kΩ,Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P7.62mm_Horizontal,2,USB D+/D- 串联匹配电阻
-R3,330Ω,Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P7.62mm_Horizontal,2,TX/RX指示灯限流电阻
+C4,10uF,Capacitor_THT:CP_Radial_D5.0mm_P2.00mm,2,电源滤波与USB VBUS稳压
+R1,10kΩ,Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal,1,RESET上拉
+R2,1kΩ,Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal,2,USB D+/D-串联匹配电阻
+R3,330Ω,Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal,2,TX/RX指示灯限流
 D1,LED_Green,LED_THT:LED_D5.0mm,1,电源指示
 D2,LED_Yellow,LED_THT:LED_D5.0mm,2,TX/RX通信指示
-SW1,SW_Push,Button_Switch_THT:SW_PUSH_6mm,1,复位按键
-J1,USB_B_Micro,Connector_USB:USB_Micro-B_Molex-105017-0001,1,USB供电与串口通信接口
-J2,Conn_01x06,Connector_PinHeader_2.54mm:PinHeader_1x06_P2.54mm_Vertical,1,ICSP下载接口
-J3,Conn_01x10,Connector_PinHeader_2.54mm:PinHeader_1x10_P2.54mm_Vertical,2,Arduino兼容排针引出IO
+SW1,SW_Push,Button_Switch_THT:SW_PUSH_6mm,1,手动复位按键
+J1,USB_B_Mini,Connector_USB:USB_Mini-B_Wuerth_548-0000,1,USB供电与下载接口
+J2,Conn_01x06,Connector_PinHeader_2.54mm:PinHeader_1x06_P2.54mm_Vertical,1,ICSP下载排针
+J3,Conn_01x10,Connector_PinHeader_2.54mm:PinHeader_1x10_P2.54mm_Vertical,2,Arduino兼容IO排针
