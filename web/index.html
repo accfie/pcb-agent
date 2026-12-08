@@ -227,6 +227,20 @@
   .ghost.mini.on{background:var(--accent);color:#fff;border-color:var(--accent)}
   .pcbwrap .empty{color:var(--muted);font-size:13px}
 
+  /* 标记的悬停提示：原生 title 要等一秒、样式不可控，自己画一个 */
+  .mark::after{                      /* 把可点区域放大到 24px，点本身保持小 */
+    content:"";position:absolute;left:50%;top:50%;
+    width:24px;height:24px;transform:translate(-50%,-50%);border-radius:50%;
+  }
+  .tip{
+    position:fixed;z-index:99;max-width:330px;padding:8px 11px;border-radius:8px;
+    background:#1f2733;color:#fff;font-size:12.5px;line-height:1.55;
+    white-space:pre-line;pointer-events:none;
+    box-shadow:0 8px 24px rgba(15,23,42,.28);
+  }
+  .openlink{font-size:12px;color:var(--accent);text-decoration:none;white-space:nowrap}
+  .openlink:hover{text-decoration:underline}
+
   /* 原理图预览：图纸比 PCB 大得多，给横向滚动和放大 */
   .schwrap{display:block;overflow:auto;max-height:640px;padding:10px}
   .schwrap .pcbimg{max-width:1080px;width:100%;margin:0 auto}
@@ -330,6 +344,7 @@
     <div class="tunefoot">
       <span class="hint" id="pcbHint">由 kicad-cli 直接导出，和文件列表里的 PCB 是同一块板</span>
       <span class="hint" id="pcbMarks" style="margin-left:auto"></span>
+      <a class="openlink" id="pcbOpen" href="/api/pcb?side=top" target="_blank" rel="noopener">在新窗口打开 ↗</a>
     </div>
   </div>
 
@@ -347,6 +362,7 @@
     <div class="tunefoot">
       <span class="hint" id="schHint">坐标直接取自 ERC 报告，和图上引脚是同一套坐标系；鼠标停在圈上可看原因</span>
       <span class="hint" id="schCount" style="margin-left:auto"></span>
+      <a class="openlink" id="schOpen" href="/api/sch" target="_blank" rel="noopener">在新窗口打开 ↗</a>
     </div>
   </div>
 
@@ -362,6 +378,40 @@
 const $ = (s) => document.querySelector(s);
 const logEl = $("#log"), btn = $("#runBtn"), reqEl = $("#req");
 let polling = null, lastLineCount = 0, currentArtifacts = [], currentSch = null;
+
+// ---------- 标记的悬停提示 ----------
+// 不用原生 title：它要悬停约 1 秒才弹、样式跟浏览器走、长文本还会被截断。
+// 这里用一个 fixed 定位的 div，跟着标记走，立刻出现。
+let tipEl = null;
+
+function showTip(target, text) {
+  if (!tipEl) {
+    tipEl = document.createElement("div");
+    tipEl.className = "tip";
+    document.body.appendChild(tipEl);
+  }
+  tipEl.textContent = text;
+  tipEl.style.display = "block";
+  tipEl.style.left = "0px";
+  tipEl.style.top = "0px";
+
+  const r = target.getBoundingClientRect();
+  const tw = tipEl.offsetWidth, th = tipEl.offsetHeight;
+  const pad = 8;
+  let left = r.left + r.width / 2 - tw / 2;
+  left = Math.min(Math.max(pad, left), window.innerWidth - tw - pad);
+  let top = r.top - th - 8;
+  if (top < pad) top = r.bottom + 8;      // 上方放不下就翻到下面
+  tipEl.style.left = left + "px";
+  tipEl.style.top = top + "px";
+}
+
+function hideTip() {
+  if (tipEl) tipEl.style.display = "none";
+}
+
+// 滚动时位置会失效（fixed 不跟内容走），直接收起来
+window.addEventListener("scroll", hideTip, true);
 
 // ---------- 环境检测 ----------
 fetch("/api/health").then(r => r.json()).then(d => {
@@ -605,6 +655,8 @@ function loadPcb(side) {
     : "红色是顶层铜与 GND 铺铜，白色是丝印与焊盘";
   $("#sideTop").classList.toggle("on", pcbSide === "top");
   $("#sideBot").classList.toggle("on", pcbSide === "bottom");
+  // 新窗口里也要跟着当前的层，不然切到底层后点开还是顶层
+  $("#pcbOpen").href = "/api/pcb?side=" + pcbSide;
 }
 
 async function loadMarks(layer) {
@@ -634,8 +686,11 @@ async function loadMarks(layer) {
     const u = pcbSide === "bottom" ? 1 - m.u : m.u;
     dot.style.left = (u * 100).toFixed(3) + "%";
     dot.style.top = (m.v * 100).toFixed(3) + "%";
-    dot.title = m.ref + (m.pin ? "." + m.pin : "") +
-                (m.pin_name ? "  " + m.pin_name : "") + "\n" + (m.why || m.kind);
+    const text = m.ref + (m.pin ? "." + m.pin : "") +
+                 (m.pin_name ? "  " + m.pin_name : "") + "\n" + (m.why || m.kind);
+    dot.setAttribute("aria-label", text);
+    dot.addEventListener("mouseenter", () => showTip(dot, text));
+    dot.addEventListener("mouseleave", hideTip);
     layer.appendChild(dot);
   }
 }
@@ -698,8 +753,11 @@ async function loadSchMarks(layer) {
     dot.className = "mark " + m.level;
     dot.style.left = (m.u * 100).toFixed(3) + "%";
     dot.style.top = (m.v * 100).toFixed(3) + "%";
-    dot.title = m.ref + (m.pin ? "." + m.pin : "") +
-                (m.pin_name ? "  " + m.pin_name : "") + "\n" + m.why;
+    const text = m.ref + (m.pin ? "." + m.pin : "") +
+                 (m.pin_name ? "  " + m.pin_name : "") + "\n" + (m.why || m.kind);
+    dot.setAttribute("aria-label", text);
+    dot.addEventListener("mouseenter", () => showTip(dot, text));
+    dot.addEventListener("mouseleave", hideTip);
     layer.appendChild(dot);
   }
 }
