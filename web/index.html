@@ -214,9 +214,11 @@
   .viewer.dragging{cursor:grabbing}
   .viewer .stage{
     position:absolute;left:0;top:0;transform-origin:0 0;line-height:0;
-    will-change:transform;
+    /* 不要 will-change:transform：那会把 stage 提升成合成层，
+       SVG 被栅格化成纹理后再拉伸，放大照样糊 */
   }
-  .viewer .stage img{display:block;width:100%;height:auto;pointer-events:none}
+  /* 图纸是内联的 <svg>，缩放由浏览器按矢量重绘 */
+  .viewer .stage svg.art{display:block;width:100%;height:100%;pointer-events:none}
   .viewer .marks{position:absolute;inset:0;pointer-events:none}
   .viewer .empty{
     position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
@@ -613,21 +615,23 @@ function showResult(d) {
   loadSch();
 }
 
-// ---------- 图片查看器 ----------
+// ---------- 图纸查看器 ----------
 // 卡片里直接缩放拖动：滚轮以鼠标为中心缩放、按住拖动、双击复位。
-// 不把 SVG 塞进 DOM（它的 width/height 是毫米单位，会撑破布局），当 <img> 用，
-// 靠 transform 缩放；ERC 标记按百分比叠在图上，再用 --inv 反向缩放，点的视觉大小不变。
+// 图纸用 fetch 取回 SVG 后内联进 DOM（KiCad 把文字都转成了描边路径，纯矢量），
+// 缩放时浏览器按矢量重绘，放大多少倍字都清楚。
+// 早先用 <img> 装 SVG 再 transform 缩放：img 会先按固定尺寸栅格化，放大就是把位图
+// 拉大，所以字会糊。毫米单位的 width/height 由 CSS 覆盖，比例靠 viewBox 保住。
 function makeViewer(host, baseWidth, opts) {
   const st = { x: 0, y: 0, s: 1, fit: 1 };
   let baseH = 0, dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+  let art = null, seq = 0;
 
   host.innerHTML = "";
   const stage = document.createElement("div");
   stage.className = "stage";
-  const img = document.createElement("img");
   const layer = document.createElement("div");
   layer.className = "marks";
-  stage.append(img, layer);
+  stage.append(layer);
   const empty = document.createElement("div");
   empty.className = "empty";
   empty.style.display = "none";
@@ -659,6 +663,7 @@ function makeViewer(host, baseWidth, opts) {
   }
 
   function zoomAt(cx, cy, k) {
+    stage.style.willChange = "";     // 缩放必须走矢量重绘，合成层的位图会糊
     const r = host.getBoundingClientRect();
     const px = cx - r.left, py = cy - r.top;
     const ns = Math.min(Math.max(st.s * k, st.fit * 0.5), st.fit * 14);
@@ -669,21 +674,63 @@ function makeViewer(host, baseWidth, opts) {
     apply();
   }
 
-  img.onload = () => {
-    empty.style.display = "none";
-    stage.style.display = "block";
-    baseH = baseWidth * (img.naturalHeight / img.naturalWidth) || baseWidth * 0.72;
-    stage.style.width = baseWidth + "px";
-    stage.style.height = baseH + "px";
-    if (opts.onload) opts.onload(layer);   // 先把卡片显示出来，否则量到的是 0
-    fit();
-  };
-  img.onerror = () => {
+  function fail(msg) {
     stage.style.display = "none";
-    empty.textContent = opts.errorText || "还没有图，生成一次后会显示在这里";
+    empty.textContent = msg || opts.errorText || "还没有图，生成一次后会显示在这里";
     empty.style.display = "flex";
     if (opts.onerror) opts.onerror();
-  };
+  }
+
+  async function load(url) {
+    const my = ++seq;
+    let txt;
+    try {
+      const r = await fetch(url, { cache: "no-store" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      txt = await r.text();
+    } catch (_) {
+      if (my === seq) fail();
+      return;
+    }
+    if (my !== seq) return;        // 连点切换时丢掉过期的响应
+
+    const doc = new DOMParser().parseFromString(txt, "image/svg+xml");
+    const svg = doc.documentElement;
+    if (!svg || svg.nodeName.toLowerCase() !== "svg" || doc.querySelector("parsererror")) {
+      fail("图纸解析失败，重新生成一次试试");
+      return;
+    }
+    // 本地文件也清一遍脚本和事件属性；根 title 会让鼠标悬停弹出原生提示，一并去掉
+    svg.querySelectorAll("script, foreignObject, title").forEach(n => n.remove());
+    svg.querySelectorAll("*").forEach(n => {
+      for (const a of Array.from(n.attributes)) {
+        if (/^on/i.test(a.name)) n.removeAttribute(a.name);
+      }
+    });
+
+    let ratio = 0.72;
+    const vb = (svg.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
+    if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) ratio = vb[3] / vb[2];
+    svg.removeAttribute("width");     // 101.5746mm 这种尺寸会把布局撑破
+    svg.removeAttribute("height");
+    svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    svg.setAttribute("class", "art");
+
+    const first = !art;
+    if (art) art.remove();
+    stage.insertBefore(svg, layer);
+    art = svg;
+
+    baseH = baseWidth * ratio;
+    stage.style.width = baseWidth + "px";
+    stage.style.height = baseH + "px";
+    stage.style.display = "block";
+    empty.style.display = "none";
+
+    if (opts.onload) opts.onload(layer);   // 先把卡片显示出来，否则量到的是 0
+    if (first) fit();
+    else apply();                          // 切换顶层/底层时保住当前的缩放位置
+  }
 
   host.addEventListener("wheel", (e) => {
     e.preventDefault();
@@ -695,6 +742,9 @@ function makeViewer(host, baseWidth, opts) {
     if (e.target.closest(".vctl")) return;
     dragging = true;
     host.classList.add("dragging");
+    // 平移时临时提升成合成层：一张矢量图几千条路径，逐帧重绘会卡；
+    // 松手就撤掉，免得下次缩放用的是位图纹理（那正是原来字糊的原因）
+    stage.style.willChange = "transform";
     sx = e.clientX; sy = e.clientY; ox = st.x; oy = st.y;
     try { host.setPointerCapture(e.pointerId); } catch (_) {}
     hideTip();
@@ -709,6 +759,7 @@ function makeViewer(host, baseWidth, opts) {
     if (!dragging) return;
     dragging = false;
     host.classList.remove("dragging");
+    stage.style.willChange = "";
     try { host.releasePointerCapture(e.pointerId); } catch (_) {}
   };
   host.addEventListener("pointerup", endDrag);
@@ -731,7 +782,8 @@ function makeViewer(host, baseWidth, opts) {
 
   window.addEventListener("resize", () => { if (Math.abs(st.s - st.fit) < 1e-6) fit(); });
 
-  return { img, layer, fit, showEmpty: (m) => { empty.textContent = m; empty.style.display = "flex"; stage.style.display = "none"; } };
+  return { layer, fit, load,
+    showEmpty: (m) => { empty.textContent = m; empty.style.display = "flex"; stage.style.display = "none"; } };
 }
 
 // ---------- PCB 版图 ----------
@@ -756,7 +808,7 @@ function loadPcb(side) {
     });
   }
   // 只换图不重建，切换顶层/底层时缩放位置能保住
-  pcbViewer.img.src = "/api/pcb?side=" + pcbSide + "&t=" + Date.now();
+  pcbViewer.load("/api/pcb?side=" + pcbSide + "&t=" + Date.now());
 }
 
 async function loadMarks(layer) {
@@ -814,7 +866,7 @@ function loadSch() {
       onerror: () => { card.style.display = "none"; },
     });
   }
-  schViewer.img.src = "/api/sch?t=" + Date.now();
+  schViewer.load("/api/sch?t=" + Date.now());
 }
 
 async function loadSchMarks(layer) {
