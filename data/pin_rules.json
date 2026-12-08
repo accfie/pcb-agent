@@ -1,0 +1,230 @@
+{
+  "version": 1,
+  "updated": "2026-12-08",
+  "note": "ERC 只回答「这个脚连没连」，不回答「该不该连」。这份规则库补上后者：把每条违规判成 必改 / 待确认 / 可悬空。判据来自常见器件手册的常规做法，可以按自己的设计改。",
+  "verdicts": {
+    "must_fix": "必改：这样接电路功能会出错",
+    "review": "待确认：多数情况要连，但存在合理不连的场景",
+    "allowed": "可悬空：这类脚不连属于正常设计"
+  },
+
+  "kinds": {
+    "lib_symbol_issues": {
+      "verdict": "allowed",
+      "why": "符号没登记在 KiCad 的库表里。图形已内嵌进文件，不影响电路；用 KiCad 打开一次并确认库表后即消失。"
+    },
+    "endpoint_off_grid": {
+      "verdict": "allowed",
+      "why": "没对齐 1.27mm 栅格，只影响画图和布线手感，不影响电气连接。"
+    },
+    "pin_to_pin": {
+      "verdict": "allowed",
+      "why": "两个电源输出脚互连。PWR_FLAG 接到电源网络就是为了声明「这里有源」，属于正常用法。"
+    },
+    "label_dangling": {
+      "verdict": "must_fix",
+      "why": "网络标签没贴到导线上——这条网络在网表里实际不存在，是真错误。"
+    },
+    "unconnected_wire_endpoint": {
+      "verdict": "must_fix",
+      "why": "导线有一端悬空，通常是漏连。"
+    },
+    "power_pin_not_driven": {
+      "verdict": "must_fix",
+      "why": "电源网络上没有任何驱动源，需要补 PWR_FLAG 或接实际电源。"
+    },
+    "pin_not_connected": {
+      "verdict": "review",
+      "why": "引脚悬空。要不要连取决于这个脚的功能，见下面对应器件的规则。"
+    },
+    "pin_not_driven": {
+      "verdict": "review",
+      "why": "输入脚没有驱动源，多数是漏接。"
+    }
+  },
+
+  "pin_types": {
+    "电源输入": {
+      "verdict": "must_fix",
+      "why": "电源输入脚悬空，芯片不会工作。"
+    },
+    "电源输出": {
+      "verdict": "review",
+      "why": "电源输出脚悬空，可能是没用到的稳压输出，也可能是漏接。"
+    },
+    "输入": {
+      "verdict": "must_fix",
+      "why": "输入脚悬空会浮空，CMOS 输入不允许浮空（会被干扰误触发）。"
+    },
+    "输出": {
+      "verdict": "allowed",
+      "why": "没用到的输出脚可以悬空。"
+    },
+    "双向": {
+      "verdict": "allowed",
+      "why": "没用到的 GPIO 可以悬空，这是最常见的正常情况。"
+    },
+    "三态": {
+      "verdict": "allowed",
+      "why": "没用到的三态脚可以悬空。"
+    },
+    "无源": {
+      "verdict": "review",
+      "why": "无源脚要看具体器件：电阻电容的脚必须接，接插件的空脚通常没事。"
+    },
+    "自由": {
+      "verdict": "allowed",
+      "why": "自由脚不需要连接。"
+    },
+    "未指定": {
+      "verdict": "review",
+      "why": "符号没定义电气类型，无法自动判断。"
+    },
+    "不连接": {
+      "verdict": "allowed",
+      "why": "已标记为不连接。"
+    },
+    "开集电极": {
+      "verdict": "allowed",
+      "why": "开集电极输出悬空是正常的（需要外部上拉时才接）。"
+    },
+    "开射极": {
+      "verdict": "allowed",
+      "why": "开射极输出悬空是正常的。"
+    }
+  },
+
+  "symbols": {
+    "ATmega328P-P": {
+      "why": "ATmega328P：电源脚必须接，未使用的 GPIO 悬空是标准做法。",
+      "pins": {
+        "VCC": "must_fix",
+        "AVCC": "must_fix",
+        "GND": "must_fix",
+        "RESET": "must_fix",
+        "AREF": "review",
+        "XTAL1": "review",
+        "XTAL2": "review"
+      },
+      "verdict": "allowed"
+    },
+    "CH340G": {
+      "why": "CH340G：USB 数据线必须接；CTS/DSR/RI/DCD 这几个调制解调器状态输入在实际板子上常留空，芯片内部有上拉，属正常。",
+      "pins": {
+        "VCC": "must_fix",
+        "GND": "must_fix",
+        "UD+": {
+          "verdict": "must_fix",
+          "why": "USB 的 D+ 数据线悬空，主机永远枚举不到这个设备——板子插上去没反应就是这么来的。"
+        },
+        "UD-": {
+          "verdict": "must_fix",
+          "why": "USB 的 D- 数据线悬空，同上，无法枚举。"
+        },
+        "XI": {
+          "verdict": "must_fix",
+          "why": "12MHz 晶振输入脚，不接就没有时钟，串口波特率全错。"
+        },
+        "XO": {
+          "verdict": "must_fix",
+          "why": "晶振输出脚，不接就没有时钟。"
+        },
+        "V3": {
+          "verdict": "review",
+          "why": "内部 3.3V 稳压输出。用 5V 供电时应接 100nF 到地做退耦；板子只用 3.3V 时才必须接。"
+        },
+        "RXD": {
+          "verdict": "must_fix",
+          "why": "串口接收脚，接收端不该浮空（浮空会被干扰误判成起始位）。"
+        },
+        "TXD": "allowed",
+        "CTS": "allowed",
+        "DSR": "allowed",
+        "RI": "allowed",
+        "DCD": "allowed",
+        "RTS": "allowed",
+        "DTR": "allowed"
+      },
+      "verdict": "allowed"
+    },
+    "NE555P": {
+      "why": "NE555：电源脚必须接，其余脚接不接取决于具体用法（单稳/无稳/复位是否使用）。",
+      "pins": {
+        "VCC": "must_fix",
+        "GND": "must_fix"
+      },
+      "verdict": "review"
+    },
+    "L7805": {
+      "why": "三端稳压器：输入、输出、地三个脚都必须接。",
+      "pins": {
+        "VI": "must_fix",
+        "VO": "must_fix",
+        "GND": "must_fix"
+      },
+      "verdict": "must_fix"
+    },
+    "LED": {
+      "why": "LED 两个脚都必须接：一端经限流电阻接电源或地，另一端接地或电源。悬空就是不亮。",
+      "verdict": "must_fix"
+    },
+    "D": {
+      "why": "二极管两个脚都必须接，悬空等于没装。",
+      "verdict": "must_fix"
+    },
+    "D_*": {
+      "why": "二极管（肖特基/稳压/TVS 等）两个脚都必须接。",
+      "verdict": "must_fix"
+    },
+    "1N*": {
+      "why": "二极管两个脚都必须接，悬空等于没装。",
+      "verdict": "must_fix"
+    },
+    "R": {
+      "why": "电阻悬空一端等于断路，必须两端都接。",
+      "verdict": "must_fix"
+    },
+    "C": {
+      "why": "电容悬空一端等于没接，必须两端都接。",
+      "verdict": "must_fix"
+    },
+    "C_Polarized": {
+      "why": "电解电容悬空一端等于没接，必须两端都接。",
+      "verdict": "must_fix"
+    },
+    "Crystal": {
+      "why": "晶振两个脚都必须接，否则振荡电路不工作。",
+      "verdict": "must_fix"
+    },
+    "SW_Push": {
+      "why": "按键两个脚都必须接，否则按下没有回路。",
+      "verdict": "must_fix"
+    },
+    "USB_B_*": {
+      "why": "USB 座（Micro/Mini/Type-B）：VBUS/GND/D+/D- 必须接；ID 脚只在 OTG 设备里用，普通从设备留空正常；外壳脚可不接。",
+      "pins": {
+        "VBUS": "must_fix",
+        "GND": "must_fix",
+        "D+": "must_fix",
+        "D-": "must_fix",
+        "ID": "allowed",
+        "Shield": "allowed"
+      },
+      "verdict": "review"
+    },
+    "Screw_Terminal_01x02": {
+      "why": "接线端子：两个脚就是对外接口，空着也正常（看你怎么用）。",
+      "verdict": "allowed"
+    },
+    "Conn_01x*": {
+      "why": "排针/排座：备用引脚空着是正常设计，只有明确要接的脚才需要连。",
+      "verdict": "allowed"
+    },
+    "PWR_FLAG": {
+      "why": "PWR_FLAG 是虚拟符号，只在原理图里声明电源来源，PCB 上没有它，不需要连接。",
+      "verdict": "allowed"
+    }
+  },
+
+  "virtual_symbols": ["power:PWR_FLAG", "power:GND", "power:VCC", "power:+5V", "power:+3V3"]
+}

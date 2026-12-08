@@ -159,6 +159,15 @@
   .ename{font-family:var(--mono);font-size:12.5px;color:#334155;font-weight:600}
   .ecount{font-size:12px;color:var(--muted)}
   .ewhy{color:var(--muted);font-size:12.5px;margin-top:5px;line-height:1.55}
+  .erc-verdict{margin-top:4px;font-size:12.5px;opacity:.85}
+  .erc-lib{
+    font-size:12px;color:var(--muted);margin:-4px 0 12px;padding-left:2px;line-height:1.6;
+  }
+  .erc-lib b{color:#991b1b}
+  .erc-group{
+    font-size:12px;font-weight:600;color:#64748b;margin:14px 0 8px;
+    text-transform:none;letter-spacing:.2px;
+  }
   .spin{display:inline-block;animation:rot 1s linear infinite}
   @keyframes rot{to{transform:rotate(360deg)}}
 
@@ -205,16 +214,25 @@
   .pcbimg img{width:100%;height:auto;display:block}
   .pcbmarks{position:absolute;inset:0;pointer-events:none}
   .mark{
-    position:absolute;width:12px;height:12px;border-radius:50%;
-    transform:translate(-50%,-50%);background:#fff;border:3px solid var(--bad);
-    box-shadow:0 0 0 2px rgba(255,255,255,.85),0 1px 3px rgba(0,0,0,.35);
+    position:absolute;width:11px;height:11px;border-radius:50%;
+    transform:translate(-50%,-50%);background:var(--bad);
+    border:2px solid #fff;
+    box-shadow:0 0 0 1px rgba(0,0,0,.5),0 1px 3px rgba(0,0,0,.45);
     pointer-events:auto;
   }
-  .mark.bad{border-color:var(--bad)}
-  .mark.warn{border-color:#f0b429}
-  .mark.info{border-color:#6b7787}
+  /* 实心而不是空心：PCB 图上的焊盘本身就是「白心红圈」，空心标记会和焊盘混淆 */
+  .mark.bad{background:var(--bad)}
+  .mark.warn{background:#f0b429}
+  .mark.info{background:#8b97a8;width:8px;height:8px;opacity:.85}
   .ghost.mini.on{background:var(--accent);color:#fff;border-color:var(--accent)}
   .pcbwrap .empty{color:var(--muted);font-size:13px}
+
+  /* 原理图预览：图纸比 PCB 大得多，给横向滚动和放大 */
+  .schwrap{display:block;overflow:auto;max-height:640px;padding:10px}
+  .schwrap .pcbimg{max-width:1080px;width:100%;margin:0 auto}
+  .schwrap.zoom .pcbimg{max-width:none;width:1900px}
+  .schwrap .mark{width:10px;height:10px;border-width:2px}
+  .schwrap .mark.info{width:7px;height:7px}
 </style>
 </head>
 <body>
@@ -312,6 +330,23 @@
     <div class="tunefoot">
       <span class="hint" id="pcbHint">由 kicad-cli 直接导出，和文件列表里的 PCB 是同一块板</span>
       <span class="hint" id="pcbMarks" style="margin-left:auto"></span>
+    </div>
+  </div>
+
+  <div class="card" id="schCard" style="display:none">
+    <div class="label" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span>原理图 · ERC 标点</span>
+      <span style="font-weight:400;color:var(--muted);font-size:12px" id="schLegend">红圈＝必改，橙圈＝待确认</span>
+      <span style="margin-left:auto;display:flex;gap:6px">
+        <button class="ghost mini on" data-sch="fix" id="schFixBtn">只看要改的</button>
+        <button class="ghost mini" data-sch="all" id="schAllBtn">全部</button>
+        <button class="ghost mini" id="schZoomBtn">放大</button>
+      </span>
+    </div>
+    <div class="pcbwrap schwrap" id="schWrap"></div>
+    <div class="tunefoot">
+      <span class="hint" id="schHint">坐标直接取自 ERC 报告，和图上引脚是同一套坐标系；鼠标停在圈上可看原因</span>
+      <span class="hint" id="schCount" style="margin-left:auto"></span>
     </div>
   </div>
 
@@ -528,6 +563,7 @@ function showResult(d) {
   loadParts();
   loadVersions();
   loadPcb();
+  loadSch();
 }
 
 // ---------- PCB 预览 ----------
@@ -535,12 +571,6 @@ function showResult(d) {
 // 直接当图片用，交给 CSS 的 max-width 约束。
 // ERC 的问题点按百分比叠在图上，所以不依赖 SVG 自己的坐标系。
 let pcbSide = "top";
-
-const KIND_TEXT = {
-  pin_not_connected: "引脚悬空",
-  pin_not_driven: "输入脚无驱动源",
-  pin_to_pin: "两脚互连（无源晶振这类属正常）",
-};
 
 function loadPcb(side) {
   if (side) pcbSide = side;
@@ -594,7 +624,9 @@ async function loadMarks(layer) {
   }
   const bad = marks.filter(m => m.level === "bad").length;
   const warn = marks.filter(m => m.level === "warn").length;
-  hint.textContent = "ERC 标出 " + marks.length + " 处：" + bad + " 悬空 / " + warn + " 无驱动";
+  const info = marks.filter(m => m.level === "info").length;
+  hint.textContent = "ERC 标出 " + marks.length + " 处：必改 " + bad +
+                     " · 待确认 " + warn + " · 可悬空 " + info;
 
   for (const m of marks) {
     const dot = document.createElement("span");
@@ -602,7 +634,8 @@ async function loadMarks(layer) {
     const u = pcbSide === "bottom" ? 1 - m.u : m.u;
     dot.style.left = (u * 100).toFixed(3) + "%";
     dot.style.top = (m.v * 100).toFixed(3) + "%";
-    dot.title = m.ref + "." + m.pin + " — " + (KIND_TEXT[m.kind] || m.kind);
+    dot.title = m.ref + (m.pin ? "." + m.pin : "") +
+                (m.pin_name ? "  " + m.pin_name : "") + "\n" + (m.why || m.kind);
     layer.appendChild(dot);
   }
 }
@@ -610,6 +643,80 @@ async function loadMarks(layer) {
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-side]");
   if (b) loadPcb(b.dataset.side);
+});
+
+// ---------- 原理图 ERC 标点 ----------
+let schFilter = "fix", schZoom = false;
+
+function loadSch() {
+  const wrap = $("#schWrap"), card = $("#schCard");
+  if (!wrap || !card) return;
+  wrap.innerHTML = '<div class="empty">正在导出原理图…</div>';
+
+  const box = document.createElement("div");
+  box.className = "pcbimg";
+  const img = document.createElement("img");
+  img.alt = "原理图";
+  const layer = document.createElement("div");
+  layer.className = "pcbmarks";
+  box.appendChild(img);
+  box.appendChild(layer);
+
+  img.onload = () => {
+    wrap.innerHTML = "";
+    wrap.appendChild(box);
+    card.style.display = "block";
+    loadSchMarks(layer);
+  };
+  img.onerror = () => {
+    card.style.display = "none";
+  };
+  img.src = "/api/sch?t=" + Date.now();
+}
+
+async function loadSchMarks(layer) {
+  layer.innerHTML = "";
+  let d;
+  try {
+    d = await (await fetch("/api/sch-marks?t=" + Date.now())).json();
+  } catch {
+    $("#schCount").textContent = "";
+    return;
+  }
+  const all = d.marks || [];
+  const bad = all.filter(m => m.level === "bad").length;
+  const warn = all.filter(m => m.level === "warn").length;
+  const info = all.filter(m => m.level === "info").length;
+  $("#schCount").textContent = all.length
+    ? "必改 " + bad + " · 待确认 " + warn + " · 可悬空 " + info
+    : (d.reason || "没有可标注的问题点");
+
+  // 默认只画要处理的：图纸密集，几十个灰点糊成一片反而看不清
+  const shown = schFilter === "fix" ? all.filter(m => m.level !== "info") : all;
+  for (const m of shown) {
+    const dot = document.createElement("span");
+    dot.className = "mark " + m.level;
+    dot.style.left = (m.u * 100).toFixed(3) + "%";
+    dot.style.top = (m.v * 100).toFixed(3) + "%";
+    dot.title = m.ref + (m.pin ? "." + m.pin : "") +
+                (m.pin_name ? "  " + m.pin_name : "") + "\n" + m.why;
+    layer.appendChild(dot);
+  }
+}
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-sch]");
+  if (b) {
+    schFilter = b.dataset.sch;
+    $("#schFixBtn").classList.toggle("on", schFilter === "fix");
+    $("#schAllBtn").classList.toggle("on", schFilter === "all");
+    loadSch();
+  }
+  if (e.target.closest("#schZoomBtn")) {
+    schZoom = !schZoom;
+    $("#schWrap").classList.toggle("zoom", schZoom);
+    $("#schZoomBtn").classList.toggle("on", schZoom);
+  }
 });
 
 // ---------- 历史版本 ----------
@@ -737,6 +844,7 @@ $("#ercBtn").addEventListener("click", async () => {
     renderErc(d);
     $("#ercHint").textContent = "检查对象：" + currentSch;
     loadPcb();          // ERC 出了新报告，顺手把版图上的问题点重标一遍
+    loadSch();          // 原理图上的标点同理
   } catch (err) {
     $("#ercBox").innerHTML = '<div class="err">' + escapeHtml(String(err.message)) + "</div>";
     $("#ercHint").textContent = "检查失败";
@@ -747,25 +855,61 @@ $("#ercBtn").addEventListener("click", async () => {
   }
 });
 
-const LEVEL_CLASS = { "可忽略": 0, "多为正常": 1, "需注意": 2, "严重": 3 };
+const VERDICT_BADGE = {
+  must_fix: ["l3", "必改"],
+  review: ["l2", "待确认"],
+  allowed: ["l0", "可悬空"],
+};
 
 function renderErc(d) {
   if (!d.total) {
     $("#ercBox").innerHTML = '<div class="erc-sum good">✓ 没有电气规则违规项，这块图干净。</div>';
     return;
   }
-  const cls = d.level === 2 ? "bad" : d.level === 1 ? "warn" : "good";
-  const mark = d.level === 2 ? "✕" : d.level === 1 ? "!" : "✓";
-  let html = '<div class="erc-sum ' + cls + '"><b>' + mark + " 共 " + d.total + " 条</b> · " +
-             escapeHtml(d.verdict) + "</div>";
-  for (const it of d.items) {
-    const c = it.level in LEVEL_CLASS ? LEVEL_CLASS[it.level] : 2;
-    html += '<div class="erc-item"><div class="erc-line">' +
-            '<span class="badge l' + c + '">' + escapeHtml(it.level) + "</span>" +
-            '<span class="ename">' + escapeHtml(it.kind) + "</span>" +
-            '<span class="ecount">×' + it.count + "</span></div>" +
-            '<div class="ewhy">' + escapeHtml(it.why) + "</div></div>";
+  const c = d.counts || { must_fix: 0, review: 0, allowed: 0 };
+  const cls = c.must_fix ? "bad" : c.review ? "warn" : "good";
+  const mark = c.must_fix ? "✕" : c.review ? "!" : "✓";
+  let html = '<div class="erc-sum ' + cls + '"><div><b>' + mark + " 共 " + d.total + " 条</b> · " +
+             "必改 " + c.must_fix + " · 待确认 " + c.review + " · 可悬空 " + c.allowed +
+             '<div class="erc-verdict">' + escapeHtml(d.verdict) + "</div></div></div>";
+
+  if (d.library) {
+    const L = d.library;
+    html += '<div class="erc-lib">规则库 ' + escapeHtml(L.file) + " v" + escapeHtml(String(L.version)) +
+            "：器件级判定 " + L.device + " 条 · 按引脚类型 " + L.pin_type +
+            " 条 · 按问题类型 " + L.generic + " 条" +
+            (L.fallback ? ' · <b>未收录 ' + L.fallback + " 条</b>" : "") + "</div>";
   }
+
+  // 要处理的逐条列出来：这类才是需要动手的
+  for (const v of ["must_fix", "review"]) {
+    const rows = (d.findings || []).filter(f => f.verdict === v);
+    if (!rows.length) continue;
+    const bc = VERDICT_BADGE[v];
+    html += '<div class="erc-group">' + bc[1] + " " + rows.length + " 条</div>";
+    for (const f of rows) {
+      const where = f.pin ? f.ref + "." + f.pin : (f.ref || "—");
+      html += '<div class="erc-item"><div class="erc-line">' +
+              '<span class="badge ' + bc[0] + '">' + bc[1] + "</span>" +
+              '<span class="ename">' + escapeHtml(f.kind) + "</span>" +
+              '<span class="ecount">' + escapeHtml(where) +
+              (f.pin_name ? " (" + escapeHtml(f.pin_name) + ")" : "") + "</span></div>" +
+              '<div class="ewhy">' + escapeHtml(f.why) + "</div></div>";
+    }
+  }
+
+  // 不需要动的按类型折叠成一行，避免刷屏
+  const allowed = (d.items || []).filter(i => i.allowed);
+  if (allowed.length) {
+    html += '<div class="erc-group">可悬空 ' + c.allowed + " 条（不需要改）</div>";
+    for (const it of allowed) {
+      html += '<div class="erc-item"><div class="erc-line">' +
+              '<span class="badge l0">可悬空</span>' +
+              '<span class="ename">' + escapeHtml(it.kind) + "</span>" +
+              '<span class="ecount">×' + it.allowed + "</span></div></div>";
+    }
+  }
+
   if (d.report_url) {
     html += '<div style="margin-top:8px"><a href="' + d.report_url +
             '" target="_blank" rel="noopener" style="font-size:12px;color:var(--accent);text-decoration:none">' +

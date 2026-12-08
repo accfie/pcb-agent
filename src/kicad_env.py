@@ -138,7 +138,7 @@ def run(cmd: list, timeout: int = 30) -> tuple:
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            **winproc.no_window(),
+            **winproc.hidden(),
         )
         return proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()
     except FileNotFoundError:

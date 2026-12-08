@@ -34,7 +34,7 @@ def export_netlist(sch: Path, out: Path) -> tuple:
             text=True,
             encoding="utf-8",
             errors="replace",
-            **winproc.no_window(),
+            **winproc.hidden(),
         )
     except Exception as exc:  # noqa: BLE001
         return False, str(exc)

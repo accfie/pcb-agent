@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import erc_report  # noqa: E402  （ERC 检查逻辑与命令行共用一份）
+import sch_marks  # noqa: E402  （ERC 问题点 -> 原理图坐标）
 from src import kicad_env, netlist_check, winproc  # noqa: E402
 
 # pythonw.exe 没有控制台，sys.stdout / sys.stderr 是 None，任何 print 都会直接抛
@@ -213,9 +214,10 @@ def _spawn_hint() -> str:
             "请双击桌面上的 PCB Agent 图标重启服务（结果已保存，不会丢），然后重试。")
 
 
-# 实测这个环境里一个服务进程最多能跑 2 次任务（第 3 次重建必返回 5），
-# 所以干脆提前拦住，别让用户等 20 秒再看到失败。
-MAX_TASKS_PER_PROCESS = 2
+# 实测：改成 STARTUPINFO 隐藏窗口（而不是 CREATE_NO_WINDOW）之后，一个服务进程
+# 能连续跑 5 次任务（之前只有 2 次）。第 6 次开始仍可能创建不了子进程，所以留
+# 一次余量提前拦住，别让用户等 20 秒才看到失败。
+MAX_TASKS_PER_PROCESS = 5
 
 
 def _over_quota() -> bool:
@@ -293,6 +295,69 @@ def _pcb_svg(side: str = "top"):
     return svg if svg.is_file() else None
 
 
+def _current_sch():
+    """当前这块板的原理图路径与板名。"""
+    net = _current_netlist()
+    if net is None:
+        return None, None
+    board = net.stem.replace("_netlist", "")
+    sch = OUT / (board + ".kicad_sch")
+    return (sch, board) if sch.is_file() else (None, None)
+
+
+def _sch_svg():
+    """把当前原理图导成 SVG，供网页内嵌预览并叠加 ERC 标记。
+
+    和 PCB 预览同一套路：kicad-cli 直接导，按 mtime 缓存。原理图比 PCB 大
+    （A2 图纸 594×420 mm），导出约 1 秒。--exclude-drawing-sheet 去掉图框，
+    页面里更干净，而且不影响坐标系——viewBox 仍是整张图纸的毫米尺寸。
+    """
+    sch, board = _current_sch()
+    if sch is None:
+        return None
+    out_dir = PREVIEW_DIR / "sch"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    svg = out_dir / (board + ".svg")
+    if svg.is_file() and svg.stat().st_mtime >= sch.stat().st_mtime:
+        return svg
+    cli = kicad_env.kicad_cli_path()
+    if not cli:
+        return None
+    subprocess.run(
+        [str(cli), "sch", "export", "svg",
+         "--output", str(out_dir),
+         "--exclude-drawing-sheet",
+         str(sch)],
+        capture_output=True, **winproc.hidden(),
+    )
+    return svg if svg.is_file() else None
+
+
+def _sch_marks():
+    """ERC 问题点在原理图上的归一化坐标（纯 Python，不需要 pcbnew）。
+
+    ERC 报告里的坐标就是图纸坐标，SVG 的 viewBox 也是同一套，所以只要把
+    报告的坐标除以画布宽高即可 —— 比 PCB 那边靠位号+引脚号查焊盘简单得多。
+    """
+    sch, board = _current_sch()
+    if sch is None:
+        return None
+    svg = _sch_svg()
+    if svg is None:
+        return {"ok": False, "marks": [], "reason": "原理图还没导出成 SVG"}
+    rpt = OUT / (board + ".erc.rpt")
+    if not rpt.is_file():
+        return {"ok": False, "marks": [], "reason": "还没有跑过 ERC，先点上面的电气检查"}
+    # 报告比原理图旧 = 板子重建过但没重新检查，这时候的坐标是上一版的，标上去会指错地方
+    if rpt.stat().st_mtime < sch.stat().st_mtime:
+        return {"ok": False, "marks": [],
+                "reason": "原理图重建过，ERC 报告已过期，请重新点一次电气检查"}
+    try:
+        return sch_marks.build(sch, svg)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "marks": [], "reason": "打点失败：%r" % exc}
+
+
 def _pcb_marks():
     """把 ERC 报告里的问题点落到焊盘坐标上（没有 ERC 报告就返回 None）。
 
@@ -305,6 +370,10 @@ def _pcb_marks():
     rpt = OUT / (board + ".erc.rpt")
     if not rpt.is_file():
         return None
+    # 报告比 PCB 旧 = 板子重建过但没重新检查，坐标是上一版的，标上去会指错焊盘
+    if rpt.stat().st_mtime < pcb.stat().st_mtime:
+        return {"ok": False, "marks": [],
+                "reason": "PCB 重建过，ERC 报告已过期，请重新点一次电气检查"}
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
     js = PREVIEW_DIR / (board + ".marks.json")
     newest = max(pcb.stat().st_mtime, rpt.stat().st_mtime)
@@ -676,6 +745,19 @@ class Handler(BaseHTTPRequestHandler):
             if svg is None:
                 return self._json({"error": "还没有 PCB，先生成一块板"}, 404)
             return self._send(200, svg.read_bytes(), "image/svg+xml; charset=utf-8")
+
+        if path == "/api/sch":
+            svg = _sch_svg()
+            if svg is None:
+                return self._json({"error": "还没有原理图，先生成一块板"}, 404)
+            return self._send(200, svg.read_bytes(), "image/svg+xml; charset=utf-8")
+
+        if path == "/api/sch-marks":
+            data = _sch_marks()
+            if data is None:
+                return self._json({"ok": False, "marks": [],
+                                   "reason": "还没有原理图"}, 200)
+            return self._json(data)
 
         if path == "/api/pcb-marks":
             data = _pcb_marks()

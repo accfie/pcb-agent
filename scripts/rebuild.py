@@ -140,7 +140,7 @@ def main() -> int:
         subprocess.run(
             [str(cli), "sch", "export", "pdf", "--output", str(pdf), str(sch_path)],
             capture_output=True,
-            **winproc.no_window(),
+            **winproc.hidden(),
         )
         if pdf.exists():
             print("  [ OK ] %s" % pdf.name)
@@ -155,7 +155,7 @@ def main() -> int:
         encoding="utf-8",
         errors="replace",
         cwd=str(ROOT),
-        **winproc.no_window(),
+        **winproc.hidden(),
     )
     if proc.stdout:
         print(proc.stdout.rstrip())
@@ -176,7 +176,7 @@ def main() -> int:
         encoding="utf-8",
         errors="replace",
         cwd=str(ROOT),
-        **winproc.no_window(),
+        **winproc.hidden(),
     )
     if not pcb_path.exists():
         print("  [FAIL] PCB 没生成")
@@ -190,7 +190,7 @@ def main() -> int:
         text=True,
         encoding="utf-8",
         errors="replace",
-        **winproc.no_window(),
+        **winproc.hidden(),
     )
     m = re.search(r"发现 (\d+) 条违规项", drc.stdout or "")
     u = re.search(r"发现 (\d+) 个未连接", drc.stdout or "")
