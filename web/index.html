@@ -134,7 +134,6 @@
   .fname{font-weight:600;font-size:13px;word-break:break-all}
   .fmeta{color:var(--muted);font-size:11.5px;margin-top:2px}
 
-  iframe.preview{width:100%;height:520px;border:1px solid var(--line);border-radius:10px;background:#fff;margin-top:14px}
 
   /* ERC 检查 */
   .toolbar{display:flex;align-items:center;gap:11px;margin:4px 0 14px;flex-wrap:wrap}
@@ -176,7 +175,6 @@
   footer{color:#9aa5b4;font-size:12px;text-align:center;margin-top:26px}
   @media(max-width:640px){
     .wrap{padding:18px 14px 40px}
-    iframe.preview{height:360px}
     header{flex-direction:column;gap:10px}
   }
 
@@ -205,18 +203,46 @@
   .ghost.mini{padding:4px 10px;font-size:12px;border-radius:6px;white-space:nowrap}
   .parts td.ver-time{font-variant-numeric:tabular-nums;white-space:nowrap;font-size:12px}
 
-  /* PCB 预览 */
-  .pcbwrap{
-    margin-top:14px;padding:14px;border:1px solid var(--line);border-radius:10px;
-    background:#fff;display:flex;justify-content:center;align-items:center;min-height:120px;
+  /* ---------- 图片查看器：滚轮缩放 + 拖动平移 ---------- */
+  .viewer{
+    position:relative;overflow:hidden;margin-top:14px;
+    border:1px solid var(--line);border-radius:10px;background:#fff;
+    cursor:grab;touch-action:none;user-select:none;
   }
-  .pcbimg{position:relative;display:block;width:100%;max-width:720px;line-height:0}
-  .pcbimg img{width:100%;height:auto;display:block}
-  .pcbmarks{position:absolute;inset:0;pointer-events:none}
+  .viewer.pcb{height:560px}
+  .viewer.sch{height:620px}
+  .viewer.dragging{cursor:grabbing}
+  .viewer .stage{
+    position:absolute;left:0;top:0;transform-origin:0 0;line-height:0;
+    will-change:transform;
+  }
+  .viewer .stage img{display:block;width:100%;height:auto;pointer-events:none}
+  .viewer .marks{position:absolute;inset:0;pointer-events:none}
+  .viewer .empty{
+    position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+    color:var(--muted);font-size:13px;
+  }
+  .vctl{
+    position:absolute;right:10px;bottom:10px;z-index:3;display:flex;gap:2px;
+    padding:4px;border:1px solid var(--line);border-radius:9px;
+    background:rgba(255,255,255,.95);box-shadow:0 2px 10px rgba(15,23,42,.1);
+  }
+  .vctl button{
+    width:27px;height:27px;border:0;border-radius:6px;background:transparent;
+    color:#334155;font-size:15px;line-height:1;cursor:pointer;
+  }
+  .vctl button:hover{background:#eef2f7}
+  .vctl button[data-z="fit"]{width:auto;padding:0 9px;font-size:12px}
+  .vctl .lvl{
+    min-width:42px;text-align:center;font-size:11px;color:var(--muted);
+    line-height:27px;font-variant-numeric:tabular-nums;
+  }
+
   .mark{
     position:absolute;width:11px;height:11px;border-radius:50%;
-    transform:translate(-50%,-50%);background:var(--bad);
-    border:2px solid #fff;
+    /* --inv 由查看器在缩放时写入，保证点的大小不跟着放大 */
+    transform:translate(-50%,-50%) scale(var(--inv,1));
+    background:var(--bad);border:2px solid #fff;
     box-shadow:0 0 0 1px rgba(0,0,0,.5),0 1px 3px rgba(0,0,0,.45);
     pointer-events:auto;
   }
@@ -225,7 +251,6 @@
   .mark.warn{background:#f0b429}
   .mark.info{background:#8b97a8;width:8px;height:8px;opacity:.85}
   .ghost.mini.on{background:var(--accent);color:#fff;border-color:var(--accent)}
-  .pcbwrap .empty{color:var(--muted);font-size:13px}
 
   /* 标记的悬停提示：原生 title 要等一秒、样式不可控，自己画一个 */
   .mark::after{                      /* 把可点区域放大到 24px，点本身保持小 */
@@ -238,15 +263,6 @@
     white-space:pre-line;pointer-events:none;
     box-shadow:0 8px 24px rgba(15,23,42,.28);
   }
-  .openlink{font-size:12px;color:var(--accent);text-decoration:none;white-space:nowrap}
-  .openlink:hover{text-decoration:underline}
-
-  /* 原理图预览：图纸比 PCB 大得多，给横向滚动和放大 */
-  .schwrap{display:block;overflow:auto;max-height:640px;padding:10px}
-  .schwrap .pcbimg{max-width:1080px;width:100%;margin:0 auto}
-  .schwrap.zoom .pcbimg{max-width:none;width:1900px}
-  .schwrap .mark{width:10px;height:10px;border-width:2px}
-  .schwrap .mark.info{width:7px;height:7px}
 </style>
 </head>
 <body>
@@ -340,34 +356,27 @@
         <button class="ghost mini" data-side="bottom" id="sideBot">底层</button>
       </span>
     </div>
-    <div class="pcbwrap" id="pcbWrap"></div>
+    <div class="viewer pcb" id="pcbView"></div>
     <div class="tunefoot">
-      <span class="hint" id="pcbHint">由 kicad-cli 直接导出，和文件列表里的 PCB 是同一块板</span>
+      <span class="hint" id="pcbHint">滚轮缩放 · 按住拖动 · 双击复位</span>
       <span class="hint" id="pcbMarks" style="margin-left:auto"></span>
-      <a class="openlink" id="pcbOpen" href="/api/pcb?side=top" target="_blank" rel="noopener">在新窗口打开 ↗</a>
     </div>
   </div>
 
   <div class="card" id="schCard" style="display:none">
     <div class="label" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <span>原理图 · ERC 标点</span>
-      <span style="font-weight:400;color:var(--muted);font-size:12px" id="schLegend">红圈＝必改，橙圈＝待确认</span>
+      <span style="font-weight:400;color:var(--muted);font-size:12px" id="schLegend">红＝必改，橙＝待确认；滚轮缩放 · 拖动平移</span>
       <span style="margin-left:auto;display:flex;gap:6px">
         <button class="ghost mini on" data-sch="fix" id="schFixBtn">只看要改的</button>
         <button class="ghost mini" data-sch="all" id="schAllBtn">全部</button>
-        <button class="ghost mini" id="schZoomBtn">放大</button>
       </span>
     </div>
-    <div class="pcbwrap schwrap" id="schWrap"></div>
+    <div class="viewer sch" id="schView"></div>
     <div class="tunefoot">
       <span class="hint" id="schHint">坐标直接取自 ERC 报告，和图上引脚是同一套坐标系；鼠标停在圈上可看原因</span>
       <span class="hint" id="schCount" style="margin-left:auto"></span>
-      <a class="openlink" id="schOpen" href="/api/sch" target="_blank" rel="noopener">在新窗口打开 ↗</a>
     </div>
-  </div>
-
-  <div class="card" id="previewCard" style="display:none">
-    <div id="previewBox"></div>
   </div>
 
   <footer>本地运行 · 模型调用走 .env 配置的接口 · 文件输出到 out/auto<br>
@@ -506,8 +515,8 @@ async function tick() {
         '<div class="verdict bad"><span class="big">✕</span><div>生成失败<small>' +
         escapeHtml(d.error || "请查看上面的日志") + "</small></div></div>";
       $("#files").innerHTML = "";
-      $("#previewBox").innerHTML = "";
-      $("#previewCard").style.display = "none";
+      $("#pcbCard").style.display = "none";
+      $("#schCard").style.display = "none";
     }
   }
 }
@@ -588,18 +597,6 @@ function showResult(d) {
     '</a>'
   ).join("") || '<div class="empty">没有找到产物文件</div>';
 
-  const pdf = files.find(f => f.kind === "pdf");
-  $("#previewCard").style.display = pdf ? "block" : "none";
-  $("#previewBox").innerHTML = pdf
-    ? '<div style="margin-top:16px">' +
-      '<div class="label" style="display:flex;justify-content:space-between;align-items:center">' +
-      '<span>原理图预览</span>' +
-      '<a href="' + pdf.url + '" target="_blank" rel="noopener" ' +
-      'style="font-size:12px;color:var(--accent);text-decoration:none;font-weight:500">在新窗口打开 ↗</a>' +
-      '</div>' +
-      '<iframe class="preview" src="' + pdf.url + '"></iframe></div>'
-    : "";
-
   currentArtifacts = files;
   // 记住本次的原理图，供 ERC 使用；同时清掉上一轮的检查结果
   const sch = files.find(f => f.kind === "kicad");
@@ -616,47 +613,150 @@ function showResult(d) {
   loadSch();
 }
 
-// ---------- PCB 预览 ----------
-// 不把 SVG 塞进 DOM（它的 width/height 是毫米单位，会撑破布局），
-// 直接当图片用，交给 CSS 的 max-width 约束。
-// ERC 的问题点按百分比叠在图上，所以不依赖 SVG 自己的坐标系。
-let pcbSide = "top";
+// ---------- 图片查看器 ----------
+// 卡片里直接缩放拖动：滚轮以鼠标为中心缩放、按住拖动、双击复位。
+// 不把 SVG 塞进 DOM（它的 width/height 是毫米单位，会撑破布局），当 <img> 用，
+// 靠 transform 缩放；ERC 标记按百分比叠在图上，再用 --inv 反向缩放，点的视觉大小不变。
+function makeViewer(host, baseWidth, opts) {
+  const st = { x: 0, y: 0, s: 1, fit: 1 };
+  let baseH = 0, dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+
+  host.innerHTML = "";
+  const stage = document.createElement("div");
+  stage.className = "stage";
+  const img = document.createElement("img");
+  const layer = document.createElement("div");
+  layer.className = "marks";
+  stage.append(img, layer);
+  const empty = document.createElement("div");
+  empty.className = "empty";
+  empty.style.display = "none";
+  host.append(stage, empty);
+
+  const ctl = document.createElement("div");
+  ctl.className = "vctl";
+  ctl.innerHTML = '<button data-z="out" title="缩小">−</button>' +
+                  '<span class="lvl">100%</span>' +
+                  '<button data-z="in" title="放大">+</button>' +
+                  '<button data-z="fit" title="适应窗口">适应</button>';
+  host.append(ctl);
+  const lvl = ctl.querySelector(".lvl");
+
+  function apply() {
+    stage.style.transform = "translate(" + st.x + "px," + st.y + "px) scale(" + st.s + ")";
+    stage.style.setProperty("--inv", String(1 / st.s));
+    lvl.textContent = Math.round((st.s / st.fit) * 100) + "%";
+  }
+
+  function fit() {
+    const vw = host.clientWidth, vh = host.clientHeight;
+    if (!vw || !vh || !baseH) return;
+    st.fit = Math.min(vw / baseWidth, vh / baseH);
+    st.s = st.fit;
+    st.x = (vw - baseWidth * st.s) / 2;
+    st.y = (vh - baseH * st.s) / 2;
+    apply();
+  }
+
+  function zoomAt(cx, cy, k) {
+    const r = host.getBoundingClientRect();
+    const px = cx - r.left, py = cy - r.top;
+    const ns = Math.min(Math.max(st.s * k, st.fit * 0.5), st.fit * 14);
+    const f = ns / st.s;
+    st.x = px - (px - st.x) * f;
+    st.y = py - (py - st.y) * f;
+    st.s = ns;
+    apply();
+  }
+
+  img.onload = () => {
+    empty.style.display = "none";
+    stage.style.display = "block";
+    baseH = baseWidth * (img.naturalHeight / img.naturalWidth) || baseWidth * 0.72;
+    stage.style.width = baseWidth + "px";
+    stage.style.height = baseH + "px";
+    if (opts.onload) opts.onload(layer);   // 先把卡片显示出来，否则量到的是 0
+    fit();
+  };
+  img.onerror = () => {
+    stage.style.display = "none";
+    empty.textContent = opts.errorText || "还没有图，生成一次后会显示在这里";
+    empty.style.display = "flex";
+    if (opts.onerror) opts.onerror();
+  };
+
+  host.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    hideTip();                       // 缩放后提示框的位置就失效了
+    zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.16 : 1 / 1.16);
+  }, { passive: false });
+
+  host.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".vctl")) return;
+    dragging = true;
+    host.classList.add("dragging");
+    sx = e.clientX; sy = e.clientY; ox = st.x; oy = st.y;
+    try { host.setPointerCapture(e.pointerId); } catch (_) {}
+    hideTip();
+  });
+  host.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    st.x = ox + (e.clientX - sx);
+    st.y = oy + (e.clientY - sy);
+    apply();
+  });
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    host.classList.remove("dragging");
+    try { host.releasePointerCapture(e.pointerId); } catch (_) {}
+  };
+  host.addEventListener("pointerup", endDrag);
+  host.addEventListener("pointercancel", endDrag);
+
+  host.addEventListener("dblclick", (e) => {
+    if (e.target.closest(".vctl") || e.target.closest(".mark")) return;
+    fit();
+  });
+
+  ctl.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-z]");
+    if (!b) return;
+    const r = host.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    if (b.dataset.z === "in") zoomAt(cx, cy, 1.4);
+    else if (b.dataset.z === "out") zoomAt(cx, cy, 1 / 1.4);
+    else fit();
+  });
+
+  window.addEventListener("resize", () => { if (Math.abs(st.s - st.fit) < 1e-6) fit(); });
+
+  return { img, layer, fit, showEmpty: (m) => { empty.textContent = m; empty.style.display = "flex"; stage.style.display = "none"; } };
+}
+
+// ---------- PCB 版图 ----------
+let pcbSide = "top", pcbViewer = null;
 
 function loadPcb(side) {
   if (side) pcbSide = side;
-  const wrap = $("#pcbWrap"), card = $("#pcbCard");
-  if (!wrap || !card) return;
-  wrap.innerHTML = '<div class="empty">正在导出 PCB 预览…</div>';
+  const host = $("#pcbView"), card = $("#pcbCard");
+  if (!host || !card) return;
 
-  const box = document.createElement("div");
-  box.className = "pcbimg";
-  const img = document.createElement("img");
-  img.alt = "PCB 版图";
-  const layer = document.createElement("div");
-  layer.className = "pcbmarks";
-  box.appendChild(img);
-  box.appendChild(layer);
-
-  img.onload = () => {
-    wrap.innerHTML = "";
-    wrap.appendChild(box);
-    card.style.display = "block";
-    loadMarks(layer);
-  };
-  img.onerror = () => {
-    wrap.innerHTML = '<div class="empty">还没有 PCB，生成一块板后会显示在这里</div>';
-    card.style.display = "block";
-    $("#pcbMarks").textContent = "";
-  };
-  img.src = "/api/pcb?side=" + pcbSide + "&t=" + Date.now();
-
+  $("#sideTop").classList.toggle("on", pcbSide === "top");
+  $("#sideBot").classList.toggle("on", pcbSide === "bottom");
   $("#pcbLegend").textContent = pcbSide === "bottom"
     ? "从背面看（已镜像）：蓝色是底层铜，白色是丝印"
     : "红色是顶层铜与 GND 铺铜，白色是丝印与焊盘";
-  $("#sideTop").classList.toggle("on", pcbSide === "top");
-  $("#sideBot").classList.toggle("on", pcbSide === "bottom");
-  // 新窗口里也要跟着当前的层，不然切到底层后点开还是顶层
-  $("#pcbOpen").href = "/api/pcb?side=" + pcbSide;
+
+  if (!pcbViewer) {
+    pcbViewer = makeViewer(host, 900, {
+      errorText: "还没有 PCB，生成一块板后会显示在这里",
+      onload: (layer) => { card.style.display = "block"; loadMarks(layer); },
+      onerror: () => { card.style.display = "block"; $("#pcbMarks").textContent = ""; },
+    });
+  }
+  // 只换图不重建，切换顶层/底层时缩放位置能保住
+  pcbViewer.img.src = "/api/pcb?side=" + pcbSide + "&t=" + Date.now();
 }
 
 async function loadMarks(layer) {
@@ -700,33 +800,21 @@ document.addEventListener("click", (e) => {
   if (b) loadPcb(b.dataset.side);
 });
 
-// ---------- 原理图 ERC 标点 ----------
-let schFilter = "fix", schZoom = false;
+// ---------- 原理图 ----------
+let schFilter = "fix", schViewer = null;
 
 function loadSch() {
-  const wrap = $("#schWrap"), card = $("#schCard");
-  if (!wrap || !card) return;
-  wrap.innerHTML = '<div class="empty">正在导出原理图…</div>';
+  const host = $("#schView"), card = $("#schCard");
+  if (!host || !card) return;
 
-  const box = document.createElement("div");
-  box.className = "pcbimg";
-  const img = document.createElement("img");
-  img.alt = "原理图";
-  const layer = document.createElement("div");
-  layer.className = "pcbmarks";
-  box.appendChild(img);
-  box.appendChild(layer);
-
-  img.onload = () => {
-    wrap.innerHTML = "";
-    wrap.appendChild(box);
-    card.style.display = "block";
-    loadSchMarks(layer);
-  };
-  img.onerror = () => {
-    card.style.display = "none";
-  };
-  img.src = "/api/sch?t=" + Date.now();
+  if (!schViewer) {
+    schViewer = makeViewer(host, 1400, {
+      errorText: "还没有原理图",
+      onload: (layer) => { card.style.display = "block"; loadSchMarks(layer); },
+      onerror: () => { card.style.display = "none"; },
+    });
+  }
+  schViewer.img.src = "/api/sch?t=" + Date.now();
 }
 
 async function loadSchMarks(layer) {
@@ -768,12 +856,8 @@ document.addEventListener("click", (e) => {
     schFilter = b.dataset.sch;
     $("#schFixBtn").classList.toggle("on", schFilter === "fix");
     $("#schAllBtn").classList.toggle("on", schFilter === "all");
-    loadSch();
-  }
-  if (e.target.closest("#schZoomBtn")) {
-    schZoom = !schZoom;
-    $("#schWrap").classList.toggle("zoom", schZoom);
-    $("#schZoomBtn").classList.toggle("on", schZoom);
+    // 只重画标记，不重新拉图，缩放位置不受影响
+    if (schViewer) loadSchMarks(schViewer.layer);
   }
 });
 
@@ -992,6 +1076,7 @@ tick();
 loadParts();
 loadVersions();
 loadPcb();
+loadSch();
 </script>
 </body>
 </html>
