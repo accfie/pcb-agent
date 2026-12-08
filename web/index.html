@@ -201,7 +201,19 @@
     margin-top:14px;padding:14px;border:1px solid var(--line);border-radius:10px;
     background:#fff;display:flex;justify-content:center;align-items:center;min-height:120px;
   }
-  .pcbwrap img{width:100%;max-width:720px;height:auto;display:block}
+  .pcbimg{position:relative;display:block;width:100%;max-width:720px;line-height:0}
+  .pcbimg img{width:100%;height:auto;display:block}
+  .pcbmarks{position:absolute;inset:0;pointer-events:none}
+  .mark{
+    position:absolute;width:12px;height:12px;border-radius:50%;
+    transform:translate(-50%,-50%);background:#fff;border:3px solid var(--bad);
+    box-shadow:0 0 0 2px rgba(255,255,255,.85),0 1px 3px rgba(0,0,0,.35);
+    pointer-events:auto;
+  }
+  .mark.bad{border-color:var(--bad)}
+  .mark.warn{border-color:#f0b429}
+  .mark.info{border-color:#6b7787}
+  .ghost.mini.on{background:var(--accent);color:#fff;border-color:var(--accent)}
   .pcbwrap .empty{color:var(--muted);font-size:13px}
 </style>
 </head>
@@ -288,10 +300,18 @@
   </div>
 
   <div class="card" id="pcbCard" style="display:none">
-    <div class="label">PCB 版图<span style="font-weight:400;color:var(--muted);font-size:12px;margin-left:8px">红色是顶层铜与 GND 铺铜，白色是丝印与焊盘</span></div>
+    <div class="label" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span>PCB 版图</span>
+      <span style="font-weight:400;color:var(--muted);font-size:12px" id="pcbLegend">红色是顶层铜与 GND 铺铜，白色是丝印与焊盘</span>
+      <span style="margin-left:auto;display:flex;gap:6px">
+        <button class="ghost mini on" data-side="top" id="sideTop">顶层</button>
+        <button class="ghost mini" data-side="bottom" id="sideBot">底层</button>
+      </span>
+    </div>
     <div class="pcbwrap" id="pcbWrap"></div>
     <div class="tunefoot">
       <span class="hint" id="pcbHint">由 kicad-cli 直接导出，和文件列表里的 PCB 是同一块板</span>
+      <span class="hint" id="pcbMarks" style="margin-left:auto"></span>
     </div>
   </div>
 
@@ -512,24 +532,85 @@ function showResult(d) {
 
 // ---------- PCB 预览 ----------
 // 不把 SVG 塞进 DOM（它的 width/height 是毫米单位，会撑破布局），
-// 直接当图片用，交给 CSS 的 max-width/max-height 约束。
-function loadPcb() {
+// 直接当图片用，交给 CSS 的 max-width 约束。
+// ERC 的问题点按百分比叠在图上，所以不依赖 SVG 自己的坐标系。
+let pcbSide = "top";
+
+const KIND_TEXT = {
+  pin_not_connected: "引脚悬空",
+  pin_not_driven: "输入脚无驱动源",
+  pin_to_pin: "两脚互连（无源晶振这类属正常）",
+};
+
+function loadPcb(side) {
+  if (side) pcbSide = side;
   const wrap = $("#pcbWrap"), card = $("#pcbCard");
   if (!wrap || !card) return;
   wrap.innerHTML = '<div class="empty">正在导出 PCB 预览…</div>';
+
+  const box = document.createElement("div");
+  box.className = "pcbimg";
   const img = document.createElement("img");
   img.alt = "PCB 版图";
+  const layer = document.createElement("div");
+  layer.className = "pcbmarks";
+  box.appendChild(img);
+  box.appendChild(layer);
+
   img.onload = () => {
     wrap.innerHTML = "";
-    wrap.appendChild(img);
+    wrap.appendChild(box);
     card.style.display = "block";
+    loadMarks(layer);
   };
   img.onerror = () => {
     wrap.innerHTML = '<div class="empty">还没有 PCB，生成一块板后会显示在这里</div>';
     card.style.display = "block";
+    $("#pcbMarks").textContent = "";
   };
-  img.src = "/api/pcb?t=" + Date.now();
+  img.src = "/api/pcb?side=" + pcbSide + "&t=" + Date.now();
+
+  $("#pcbLegend").textContent = pcbSide === "bottom"
+    ? "从背面看（已镜像）：蓝色是底层铜，白色是丝印"
+    : "红色是顶层铜与 GND 铺铜，白色是丝印与焊盘";
+  $("#sideTop").classList.toggle("on", pcbSide === "top");
+  $("#sideBot").classList.toggle("on", pcbSide === "bottom");
 }
+
+async function loadMarks(layer) {
+  layer.innerHTML = "";
+  const hint = $("#pcbMarks");
+  let d;
+  try {
+    d = await (await fetch("/api/pcb-marks?t=" + Date.now())).json();
+  } catch {
+    hint.textContent = "";
+    return;
+  }
+  const marks = d.marks || [];
+  if (!marks.length) {
+    hint.textContent = d.reason || "没有可标注的问题点";
+    return;
+  }
+  const bad = marks.filter(m => m.level === "bad").length;
+  const warn = marks.filter(m => m.level === "warn").length;
+  hint.textContent = "ERC 标出 " + marks.length + " 处：" + bad + " 悬空 / " + warn + " 无驱动";
+
+  for (const m of marks) {
+    const dot = document.createElement("span");
+    dot.className = "mark " + m.level;
+    const u = pcbSide === "bottom" ? 1 - m.u : m.u;
+    dot.style.left = (u * 100).toFixed(3) + "%";
+    dot.style.top = (m.v * 100).toFixed(3) + "%";
+    dot.title = m.ref + "." + m.pin + " — " + (KIND_TEXT[m.kind] || m.kind);
+    layer.appendChild(dot);
+  }
+}
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-side]");
+  if (b) loadPcb(b.dataset.side);
+});
 
 // ---------- 历史版本 ----------
 function fmtStamp(id) {
@@ -655,6 +736,7 @@ $("#ercBtn").addEventListener("click", async () => {
     if (!r.ok || !d.ok) throw new Error(d.error || "检查失败");
     renderErc(d);
     $("#ercHint").textContent = "检查对象：" + currentSch;
+    loadPcb();          // ERC 出了新报告，顺手把版图上的问题点重标一遍
   } catch (err) {
     $("#ercBox").innerHTML = '<div class="err">' + escapeHtml(String(err.message)) + "</div>";
     $("#ercHint").textContent = "检查失败";

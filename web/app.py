@@ -246,40 +246,87 @@ def _current_netlist():
 # PCB 预览图放单独目录，避免混进 out/auto 被当成产物收集
 PREVIEW_DIR = ROOT / "out" / ".preview"
 
-# 只导顶层：两层一起导时底层铺铜会整块盖在上面，什么都看不见
-PCB_LAYERS = "F.Cu,F.Silkscreen,Edge.Cuts"
+# 只导单层：两层一起导时底层铺铜会整块盖在顶层上面，什么都看不见
+PCB_LAYERS = {
+    "top": "F.Cu,F.Silkscreen,Edge.Cuts",
+    "bottom": "B.Cu,B.Silkscreen,Edge.Cuts",
+}
 
 
-def _pcb_svg():
-    """把最近一块 PCB 导成 SVG，供网页内嵌预览。
-
-    用 kicad-cli 直接导（0.8 秒），不引入任何前端库。缓存按 mtime 判失效：
-    PCB 被重建过就重导，否则直接复用上次的文件。
-    """
+def _current_pcb():
+    """当前这块板的 pcb 路径与板名。"""
     net = _current_netlist()
     if net is None:
-        return None
+        return None, None
     board = net.stem.replace("_netlist", "")
     pcb = OUT / (board + ".kicad_pcb")
-    if not pcb.is_file():
+    return (pcb, board) if pcb.is_file() else (None, None)
+
+
+def _pcb_svg(side: str = "top"):
+    """把当前 PCB 导成 SVG，供网页内嵌预览。
+
+    用 kicad-cli 直接导（0.8 秒），不引入任何前端库。缓存按 mtime 判失效：
+    PCB 被重建过就重导，否则直接复用上次的文件。底层视图加 --mirror，
+    这样看到的就是"从板子背面看过去"的样子。
+    """
+    pcb, board = _current_pcb()
+    if pcb is None:
         return None
+    side = "bottom" if side == "bottom" else "top"
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
-    svg = PREVIEW_DIR / (board + ".svg")
+    svg = PREVIEW_DIR / ("%s.%s.svg" % (board, side))
     if svg.is_file() and svg.stat().st_mtime >= pcb.stat().st_mtime:
         return svg
     cli = kicad_env.kicad_cli_path()
     if not cli:
         return None
-    subprocess.run(
-        [str(cli), "pcb", "export", "svg",
-         "--output", str(svg),
-         "--layers", PCB_LAYERS,
-         "--page-size-mode", "2",       # 2 = 只导板框范围，不带图纸边框
-         "--exclude-drawing-sheet",
-         str(pcb)],
-        capture_output=True, **winproc.hidden(),
-    )
+    cmd = [str(cli), "pcb", "export", "svg",
+           "--output", str(svg),
+           "--layers", PCB_LAYERS[side],
+           "--page-size-mode", "2",       # 2 = 只导板框范围，不带图纸边框
+           "--exclude-drawing-sheet"]
+    if side == "bottom":
+        cmd.append("--mirror")
+    cmd.append(str(pcb))
+    subprocess.run(cmd, capture_output=True, **winproc.hidden())
     return svg if svg.is_file() else None
+
+
+def _pcb_marks():
+    """把 ERC 报告里的问题点落到焊盘坐标上（没有 ERC 报告就返回 None）。
+
+    需要 pcbnew，所以交给 KiCad 自带的 Python 跑（约 1 秒）。结果按 pcb 与
+    erc.rpt 的 mtime 缓存，两者都没变就不重算。
+    """
+    pcb, board = _current_pcb()
+    if pcb is None:
+        return None
+    rpt = OUT / (board + ".erc.rpt")
+    if not rpt.is_file():
+        return None
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    js = PREVIEW_DIR / (board + ".marks.json")
+    newest = max(pcb.stat().st_mtime, rpt.stat().st_mtime)
+    if js.is_file() and js.stat().st_mtime >= newest:
+        try:
+            return json.loads(js.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            pass
+    kpy = kicad_env.bundled_python()
+    if not kpy:
+        return None
+    subprocess.run(
+        [str(kpy), str(ROOT / "scripts" / "pcb_marks.py"),
+         str(pcb), str(rpt), str(js)],
+        cwd=str(ROOT), capture_output=True, **winproc.hidden(),
+    )
+    if not js.is_file():
+        return None
+    try:
+        return json.loads(js.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # ---------------------------------------------------------------- 版本快照
@@ -624,10 +671,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"board": board, "versions": _versions(board) if board else []})
 
         if path == "/api/pcb":
-            svg = _pcb_svg()
+            side = (parse_qs(parsed.query).get("side") or ["top"])[0]
+            svg = _pcb_svg(side)
             if svg is None:
                 return self._json({"error": "还没有 PCB，先生成一块板"}, 404)
             return self._send(200, svg.read_bytes(), "image/svg+xml; charset=utf-8")
+
+        if path == "/api/pcb-marks":
+            data = _pcb_marks()
+            if data is None:
+                return self._json({"ok": False, "marks": [],
+                                   "reason": "还没有跑过 ERC，先点上面的电气检查"}, 200)
+            return self._json(data)
 
         if path == "/api/file":
             qs = parse_qs(parsed.query)
