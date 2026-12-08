@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -237,6 +238,14 @@ def main() -> int:
     # 0.65 mm 间距的 USB 座才布得开。规则同时写进同名 .kicad_pro，
     # 否则 kicad-cli 按内置默认（0.25/0.2）判，跟生成时用的不是一套。
     track_w, clear_w, via_d, via_drill = 0.2, 0.15, 0.6, 0.3
+    # 下面四个环境变量供 drc_loop.py 做「按 DRC 报告调参数重来」用。
+    # 不设的时候取到的就是上面这组默认值，行为与以前完全一致。
+    track_w = float(os.environ.get("PCB_TRACK_W", track_w))
+    clear_w = float(os.environ.get("PCB_CLEARANCE", clear_w))
+    # 规则值单独一份：真实场景里「画的时候用的间距」和「评审按哪条规则判」
+    # 未必一致，drc_loop 的压测模式正是靠这个制造出可修的违规。
+    rule_clear = float(os.environ.get("PCB_RULE_CLEARANCE", clear_w))
+    rule_track = float(os.environ.get("PCB_RULE_TRACK_W", track_w))
 
     pending_tracks = []
     pending_vias = []
@@ -587,7 +596,7 @@ def main() -> int:
     print("[dbg] drawings=%d zones=%d tracks=%d" % (
         len(list(board.GetDrawings())), len(list(board.Zones())), len(list(board.GetTracks()))))
     pcbnew.SaveBoard(str(out), board)
-    write_project(out, track_w, clear_w, via_d, via_drill)
+    write_project(out, rule_track, rule_clear, via_d, via_drill)
 
     # ---------- 7. 报告 ----------
     print()

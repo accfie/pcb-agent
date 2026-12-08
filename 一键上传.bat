@@ -55,9 +55,28 @@ echo   Remote ready.
 echo.
 
 git add -A
-git commit -m "W1-W6: scaffold, offline pipeline, netlist to kicad sch, verify passed" >nul 2>&1
-if errorlevel 1 echo   Nothing new to commit, already up to date.
-if not errorlevel 1 echo   Commit created.
+git diff --cached --quiet
+if not errorlevel 1 goto nothing_new
+
+echo   What did you get done? One line, it becomes the commit message.
+echo   Press Enter to use an automatic one.
+set "MSG="
+set /p MSG=  Summary: 
+
+set COUNT=0
+for /f "delims=" %%i in ('git diff --cached --name-only') do set /a COUNT+=1
+
+if not "!MSG!"=="" goto do_commit
+set "MSG=progress %date%: %COUNT% files updated"
+:do_commit
+git commit -m "!MSG!" >nul 2>&1
+echo   Commit created: !MSG!  (%COUNT% files)
+goto commit_done
+
+:nothing_new
+echo   Nothing new to commit, already up to date.
+
+:commit_done
 echo.
 
 git branch -M main

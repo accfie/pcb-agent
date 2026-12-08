@@ -12,8 +12,8 @@
 |---|---|---|
 | **桌面图标（推荐）** | 日常生成、录视频 | 双击桌面上的 **PCB Agent**，全程不出现命令行窗口，浏览器自己打开 |
 | 网页界面（要看得见日志） | 排查问题 | 双击 `一键网页版.bat`（有黑窗口，能实时看输出，日志也写进 `out/web.log`） |
-| 交互修正 | 改参数（网页版暂未包含） | 双击 `一键改参数.bat` |
-| 提交代码 | 每周留提交记录 | 双击 `一键上传.bat` |
+| 命令行改参数 | 不想开浏览器 | 双击 `一键改参数.bat`（网页里的「微调参数」区功能相同，二选一） |
+| 提交代码 | 每周留提交记录 | 双击 `一键上传.bat`，输入一句话说明本周做了什么 |
 
 桌面图标是用 `scripts/make_shortcut.py` 生成的，**直接指向 `pythonw.exe`**，
 不经过任何 `.vbs`（原因见文末"关于每改两次要重启一下"）。
@@ -176,11 +176,26 @@ pcb-agent/
 ├── 一键上传.bat             # 双击提交到 GitHub（无需命令行）
 ├── web/
 │   ├── app.py               # 本地网页服务（仅标准库）
-│   └── index.html           # 单页界面
-├── deliverables/            # 交付物：设计报告（md+docx）、原理图 PDF/KiCad、BOM
+│   └── index.html           # 单页界面：生成 / 微调 / 历史版本 / PDF 预览
+├── deliverables/            # 交付物
+│   ├── 设计报告.md / .docx
+│   ├── 答辩PPT.pptx
+│   ├── 录屏脚本.md          # 演示视频的分镜与旁白
+│   ├── 原理图.kicad_sch / 原理图.pdf
+│   ├── PCB.kicad_pcb / PCB预览.svg / PCB_DRC报告.rpt
+│   └── 元器件清单.csv
 ├── src/
 │   ├── settings.py          # 读取 .env 配置
-│   └── kicad_env.py         # 探测 KiCad 安装路径、自带 Python、pcbnew
+│   ├── kicad_env.py         # 探测 KiCad 路径、自带 Python、pcbnew
+│   ├── llm.py               # 模型调用与 JSON 重试闭环
+│   ├── netlist_check.py     # 网表结构校验
+│   ├── sch_writer.py        # 写 .kicad_sch（含符号/导线/标签）
+│   ├── sch_router.py        # 正交导线布线器
+│   ├── sch_wired.py         # 导线与引脚对齐
+│   ├── fp_fix.py            # 封装名纠正
+│   ├── pcb_layout.py        # 聚类摆放
+│   ├── pcb_router.py        # 两层 A* 布线
+│   └── winproc.py           # 子进程不弹窗（CREATE_NO_WINDOW）
 ├── scripts/
 │   ├── env_check.py         # 环境自检（W1 核心工具）
 │   ├── hello_kicad.py       # KiCad 接口连通性测试
@@ -189,14 +204,21 @@ pcb-agent/
 │   ├── netlist_to_sch.py    # 连接关系 JSON -> KiCad 原理图
 │   ├── verify_sch.py        # 原理图对账（反导网表逐网络比对）
 │   ├── netlist_to_pcb.py    # 连接关系 JSON -> PCB（需 KiCad 自带 python）
+│   ├── drc_loop.py          # DRC 闭环：判 → 改参数 → 重画 → 再判
 │   ├── erc_report.py        # ERC 电气规则检查（结果翻译成人话）
 │   ├── revise.py            # 第 5 步：一句话改设计并重新生成
-│   ├── erc_report.py        # ERC 电气规则检查（结果翻译成人话）
-│   └── md_to_docx.py        # 设计报告 Markdown -> Word
+│   ├── rebuild.py           # 改参数后从网表重建全部产物
+│   ├── offline_run.py       # 无密钥时的人工中转流程
+│   ├── auto_run.py          # 命令行全自动流水线
+│   ├── md_to_docx.py        # 设计报告 Markdown -> Word
+│   ├── make_icon.py         # 生成 icon.ico
+│   └── make_shortcut.py     # 生成桌面快捷方式
 ├── docs/
 │   ├── zero-to-week1.md     # 零基础完全手册（GitHub / 电路常识 / KiCad 手把手）
 │   ├── week1-checklist.md   # 第一周任务清单与验收标准
-│   └── kicad-crash-course.md# KiCad 概念速成 + 五个坑
+│   ├── kicad-crash-course.md# KiCad 概念速成 + 五个坑
+│   ├── failure-cases.md     # 16 个失败案例的完整记录
+│   └── how-to-check.md      # 四层验收方法
 ├── data/
 │   ├── arduino_min_system_bom.csv    # 参考 BOM（认知用，非标准答案）
 │   └── sample_netlist.json           # W3 目标输出格式样例
@@ -252,8 +274,23 @@ kicad-cli pcb drc --output out/auto/drc.rpt out/auto/Board.kicad_pcb
 生成器会同时写一份同名 `.kicad_pro`（线宽 0.2 / 间距 0.15），否则 `kicad-cli` 用内置默认值判定，
 结论不可比。布线还会计时三种网络顺序各布一遍、取失败最少的那次。
 
-实测三块板 **DRC 0 违规、0 未连接**，Arduino 板从 296.6 × 108.6 缩到 91.5 × 86.3 mm。
+实测三块板 **DRC 0 违规、0 未连接**，Arduino 板从 296.6 × 108.6 缩到 96.6 × 88.3 mm（面积降 74%）。
 布局是"簇 + 装箱"的工程近似，没有做阻抗、热与工艺，属于可演示的雏形，不是可投产的板子。
+
+## DRC 闭环
+
+只跑一次 DRC 是「检查」，不是「闭环」。`scripts/drc_loop.py` 把三步串成循环：
+**判 → 按报告改参数 → 重画再判**，最多 4 轮，评审规则固定为间距 0.15 / 线宽 0.20。
+
+```bash
+# 默认：一轮即过（就是常规出板流程）
+python scripts/drc_loop.py out/auto/555_Blinker_netlist.json
+
+# 压测：第 1 轮故意按 0.05 间距画、按 0.15 判，逼出违规再修回来
+python scripts/drc_loop.py out/auto/555_Blinker_netlist.json --stress
+```
+
+压测实测：第 1 轮 8 条违规 → 第 2 轮 6 条 → 第 3 轮 0 条收敛。不加压测时默认参数一轮通过。
 
 ## 生成之后怎么检查
 
