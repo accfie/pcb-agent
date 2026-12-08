@@ -243,6 +243,45 @@ def _current_netlist():
     return files[0] if files else None
 
 
+# PCB 预览图放单独目录，避免混进 out/auto 被当成产物收集
+PREVIEW_DIR = ROOT / "out" / ".preview"
+
+# 只导顶层：两层一起导时底层铺铜会整块盖在上面，什么都看不见
+PCB_LAYERS = "F.Cu,F.Silkscreen,Edge.Cuts"
+
+
+def _pcb_svg():
+    """把最近一块 PCB 导成 SVG，供网页内嵌预览。
+
+    用 kicad-cli 直接导（0.8 秒），不引入任何前端库。缓存按 mtime 判失效：
+    PCB 被重建过就重导，否则直接复用上次的文件。
+    """
+    net = _current_netlist()
+    if net is None:
+        return None
+    board = net.stem.replace("_netlist", "")
+    pcb = OUT / (board + ".kicad_pcb")
+    if not pcb.is_file():
+        return None
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    svg = PREVIEW_DIR / (board + ".svg")
+    if svg.is_file() and svg.stat().st_mtime >= pcb.stat().st_mtime:
+        return svg
+    cli = kicad_env.kicad_cli_path()
+    if not cli:
+        return None
+    subprocess.run(
+        [str(cli), "pcb", "export", "svg",
+         "--output", str(svg),
+         "--layers", PCB_LAYERS,
+         "--page-size-mode", "2",       # 2 = 只导板框范围，不带图纸边框
+         "--exclude-drawing-sheet",
+         str(pcb)],
+        capture_output=True, **winproc.hidden(),
+    )
+    return svg if svg.is_file() else None
+
+
 # ---------------------------------------------------------------- 版本快照
 def _board_of(net_path) -> str:
     try:
@@ -583,6 +622,12 @@ class Handler(BaseHTTPRequestHandler):
                 net = _current_netlist()
                 board = _board_of(net) if net is not None else ""
             return self._json({"board": board, "versions": _versions(board) if board else []})
+
+        if path == "/api/pcb":
+            svg = _pcb_svg()
+            if svg is None:
+                return self._json({"error": "还没有 PCB，先生成一块板"}, 404)
+            return self._send(200, svg.read_bytes(), "image/svg+xml; charset=utf-8")
 
         if path == "/api/file":
             qs = parse_qs(parsed.query)
