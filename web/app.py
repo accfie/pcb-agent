@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -37,7 +38,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import erc_report  # noqa: E402  （ERC 检查逻辑与命令行共用一份）
 import sch_marks  # noqa: E402  （ERC 问题点 -> 原理图坐标）
-from src import kicad_env, netlist_check, winproc  # noqa: E402
+from src import kicad_env, llm, netlist_check, winproc  # noqa: E402
 
 # pythonw.exe 没有控制台，sys.stdout / sys.stderr 是 None，任何 print 都会直接抛
 # AttributeError 把服务打死。有控制台就照常打印，没有就写日志文件，出问题还能翻。
@@ -662,9 +663,129 @@ def run_revise(instruction: str, changes: list) -> None:
     _save_state()
 
 
+# ---------- 问 AI：把本次生成的实况拼成事实清单 ----------
+# 原则：喂给模型的每一条都来自磁盘上的产物，不让它「凭印象」说引脚。
+CHAT_SYSTEM = """你是 PCB Agent 的硬件评审助手，服务对象是做课程大作业的学生。
+
+下面会给你「本次生成的事实」：用户需求、器件清单、网络连接、KiCad ERC 结果、DRC 报告。
+回答规则：
+1. 只依据事实回答。事实里没有的引脚、网络、数值、封装，直接说「这次生成里没有这项信息」，不要编。
+2. 引用引脚一律写成 R1.2 这种「位号.引脚号」，和页面上的标记一致。
+3. 中文回答，先给结论再给理由，控制在 400 字以内；要分步就用短列表。
+4. 说「怎么改」时要落到可操作处：改哪个元件的值（页面上「微调参数」卡片）、补哪个网络、加什么器件；
+   不要建议手改 .kicad_sch 文件。
+5. 可以解释电路原理、器件选型、每条 ERC 判定的后果、封装与布线注意点；
+   拿不准就说需要看具体文件，不要猜。
+6. 不要用 Markdown 表格（页面不渲染），用短行和缩进代替。
+7. 网表 JSON 和 ERC 报告打架时（网表说连了、ERC 说悬空），以 ERC 为准：
+   那说明原理图生成时这条连接没落到图上，是生成缺陷，要明确指出来。"""
+
+
+def _read_text(path: Path, limit: int = 0) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text[:limit] if limit else text
+
+
+def _chat_facts() -> tuple[str, dict]:
+    """收集本次生成的事实，返回（给模型看的文本, 给页面显示的摘要）。"""
+    blocks = []
+    meta = {"board": "", "parts": 0, "nets": 0, "erc": 0, "drc": 0, "has_erc": False}
+
+    req = (STATE.get("requirement") or "").strip()
+    if req:
+        blocks.append("【用户这次的需求】\n" + req)
+
+    net_path = _current_netlist()
+    board = ""
+    if net_path is not None:
+        try:
+            d = json.loads(net_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            d = {}
+        info = d.get("board") or {}
+        board = info.get("name") or _board_of(net_path)
+        comps = d.get("components") or []
+        nets = d.get("nets") or []
+        meta.update(board=board, parts=len(comps), nets=len(nets))
+
+        lines = ["【板子】%s%s" % (board, ("：" + info["description"]) if info.get("description") else "")]
+        if info.get("mcu"):
+            lines.append("【主控】%s" % info["mcu"])
+        if comps:
+            lines.append("【器件 %d 个】（位号 = 值 | 封装 | 引脚数）" % len(comps))
+            for c in comps:
+                lines.append("  %s = %s | %s | %d 脚" % (
+                    c.get("ref", ""), c.get("value", ""),
+                    str(c.get("footprint", "")).split(":")[-1],
+                    len(c.get("pins") or {})))
+        if nets:
+            lines.append("【网络 %d 个】（网络名：挂在上面的引脚）" % len(nets))
+            for n in nets:
+                nodes = n.get("nodes") or []
+                joined = ", ".join("%s.%s" % (x.get("ref", ""), x.get("pin", "")) for x in nodes)
+                lines.append("  %s: %s" % (n.get("name", ""), joined))
+        blocks.append("\n".join(lines))
+
+    if board:
+        sch = OUT / (board + ".kicad_sch")
+        rpt = OUT / (board + ".erc.rpt")
+        if sch.is_file() and rpt.is_file():
+            try:
+                findings = erc_report.build_findings(sch, _read_text(rpt))
+            except Exception:  # noqa: BLE001
+                findings = []
+            if findings:
+                meta["has_erc"] = True
+                meta["erc"] = len(findings)
+                must = [f for f in findings if f["verdict"] != "allowed"]
+                # 必改排前面：模型和人都先看要动手的
+                must.sort(key=lambda f: (f["verdict"] != "must_fix", f["ref"], f["pin"]))
+                allowed = [f for f in findings if f["verdict"] == "allowed"]
+                lines = ["【ERC 电气规则检查】共 %d 条：必改 %d · 待确认 %d · 可悬空 %d"
+                         "（verdict 是规则库的判定）" % (
+                             len(findings),
+                             sum(1 for f in must if f["verdict"] == "must_fix"),
+                             sum(1 for f in must if f["verdict"] == "review"),
+                             len(allowed))]
+                for f in must:
+                    where = ("%s.%s" % (f["ref"], f["pin"])) if f["pin"] else (f["ref"] or "-")
+                    name = ("（%s）" % f["pin_name"]) if f["pin_name"] else ""
+                    lines.append("  %s | %s | %s%s | %s" % (
+                        erc_report.LEVEL_TEXT.get(f["verdict"], f["verdict"]),
+                        f["kind"], where, name, f["why"]))
+                # 可悬空的逐条列没意义（几十条同一个原因），按类型折叠
+                if allowed:
+                    cnt = {}
+                    for f in allowed:
+                        cnt[f["kind"]] = cnt.get(f["kind"], 0) + 1
+                    lines.append("  可悬空 %d 条（不需要改，按类型）：%s" % (
+                        len(allowed), "、".join("%s×%d" % (k, v) for k, v in cnt.items())))
+                blocks.append("\n".join(lines))
+
+        drc = OUT / (board + "_drc.rpt")
+        if drc.is_file():
+            text = _read_text(drc, 6000).strip()
+            if text:
+                found = re.findall(r"Found (\d+) (?:DRC violations|unconnected pads)", text)
+                meta["drc"] = sum(int(x) for x in found)
+                blocks.append("【DRC 设计规则检查（PCB）】\n" + text)
+
+        vers = _versions(board)[:3]
+        if vers:
+            blocks.append("【最近版本】\n" + "\n".join(
+                "  %s %s（%d 个元件）" % (v["id"], v["note"] or "无说明", v["components"])
+                for v in vers))
+
+    if not blocks:
+        blocks.append("（还没有生成过设计，out/auto 里没有可用的产物）")
+    return "\n\n".join(blocks), meta
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "PCBAgent/1.0"
-
     def log_message(self, fmt, *args):  # 静音，避免刷屏
         pass
 
@@ -685,6 +806,54 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, data, code: int = 200):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self._send(code, body, "application/json; charset=utf-8")
+
+    def _chat_sse(self, question: str, history: list):
+        """把模型的输出一段段推给前端。
+
+        没有 Content-Length，靠关闭连接表示结束——这也是 HTTP/1.0 下 SSE 的常规做法，
+        浏览器 fetch 读到一块就交一块，不用等整段生成完。
+        """
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+
+        def send(obj) -> bool:
+            try:
+                self.wfile.write(
+                    ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                return False      # 用户点了「停止」或关了页面，安静收场
+
+        try:
+            facts, meta = _chat_facts()
+        except Exception as exc:  # noqa: BLE001  产物坏了也别让整页问答挂掉
+            facts, meta = "（读取本次生成的文件时出错：%s）" % str(exc)[:200], {}
+        send({"type": "meta", "meta": meta})
+
+        messages = []
+        for h in (history or [])[-6:]:
+            role = "assistant" if h.get("role") == "assistant" else "user"
+            text = str(h.get("content") or "")[:2000].strip()
+            if text:
+                messages.append({"role": role, "content": text})
+        messages.append({"role": "user", "content": question})
+
+        try:
+            for piece in llm.chat_stream(CHAT_SYSTEM + "\n\n===== 本次生成的事实 =====\n" + facts,
+                                         messages):
+                if not send({"type": "delta", "text": piece}):
+                    return
+        except llm.LLMError as exc:
+            send({"type": "error", "text": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            send({"type": "error", "text": "出错了：%s" % str(exc)[:300]})
+        send({"type": "done"})
 
     # ---------- 路由 ----------
     def do_GET(self):
@@ -845,6 +1014,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(res, 500)
             res["report_url"] = "/api/file?name=%s" % quote(res["report"])
             return self._json(res)
+
+        if parsed.path == "/api/chat":
+            question = (data.get("question") or "").strip()
+            if not question:
+                return self._json({"error": "问题不能为空"}, 400)
+            if len(question) > 1000:
+                return self._json({"error": "问题太长了，请控制在 1000 字以内"}, 400)
+            return self._chat_sse(question, data.get("history") or [])
 
         if parsed.path == "/api/reset":
             with LOCK:

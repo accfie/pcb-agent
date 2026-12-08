@@ -203,6 +203,43 @@
   .ghost.mini{padding:4px 10px;font-size:12px;border-radius:6px;white-space:nowrap}
   .parts td.ver-time{font-variant-numeric:tabular-nums;white-space:nowrap;font-size:12px}
 
+  /* ---------- 问 AI ---------- */
+  .chatlog{display:flex;flex-direction:column;gap:10px;max-height:440px;overflow-y:auto;padding:4px 2px 2px}
+  .msg{display:flex;gap:8px;align-items:flex-start}
+  .msg .who{
+    width:24px;height:24px;border-radius:7px;flex:none;display:grid;place-items:center;
+    font-size:11px;font-weight:700;color:#fff;margin-top:1px;
+  }
+  .msg.ai .who{background:linear-gradient(135deg,#2563eb,#7c3aed)}
+  .msg.me{flex-direction:row-reverse}
+  .msg.me .who{background:#94a3b8}
+  .bubble{
+    background:#f6f8fb;border:1px solid var(--line-2);border-radius:10px;
+    padding:10px 12px;font-size:13.5px;line-height:1.7;max-width:calc(100% - 40px);
+    word-break:break-word;
+  }
+  .msg.me .bubble{background:#eef4ff;border-color:#dbe6ff}
+  .bubble div{margin:0 0 3px}
+  .bubble div:last-child{margin-bottom:0}
+  .bubble b{font-weight:650}
+  .bubble code{font-family:var(--mono);font-size:12.5px;background:#e6edf8;padding:1px 5px;border-radius:4px}
+  .bubble ul,.bubble ol{margin:3px 0 6px;padding-left:19px}
+  .bubble li{margin:2px 0}
+  .bubble .cur{
+    display:inline-block;width:7px;height:14px;background:var(--accent);
+    vertical-align:-2px;border-radius:1px;animation:blink 1s steps(2) infinite;
+  }
+  @keyframes blink{50%{opacity:0}}
+  .chatsug{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}
+  .chatsend{display:flex;gap:8px;align-items:stretch;margin-top:10px}
+  .chatsend textarea{min-height:46px;max-height:130px;padding:12px 13px;font-size:14px;resize:none}
+  .chatsend button{flex:none;min-width:76px;height:46px;justify-content:center}
+  .erc-item .ask{
+    margin-left:auto;padding:2px 8px;font-size:11.5px;border-radius:6px;
+    border:1px solid var(--line);background:#fff;color:var(--muted);cursor:pointer;flex:none;
+  }
+  .erc-item .ask:hover{border-color:#c7d2fe;background:#f5f8ff;color:var(--accent-2)}
+
   /* ---------- 图片查看器：滚轮缩放 + 拖动平移 ---------- */
   .viewer{
     position:relative;overflow:hidden;margin-top:14px;
@@ -381,6 +418,23 @@
     </div>
   </div>
 
+  <div class="card" id="chatCard" style="display:none">
+    <div class="label" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span>问 AI</span>
+      <span style="font-weight:400;color:var(--muted);font-size:12px" id="chatCtx">会带上这次生成的器件、网络、ERC 与 DRC 结果</span>
+      <span style="margin-left:auto"><button class="ghost mini" id="chatClear">清空对话</button></span>
+    </div>
+    <div class="chatlog" id="chatLog"></div>
+    <div class="chatsug" id="chatSug"></div>
+    <div class="chatsend">
+      <textarea id="chatIn" rows="1" placeholder="问点什么：这些必改项怎么修？R1 为什么用 10k？USB 差分对布线要注意什么？"></textarea>
+      <button class="primary" id="chatSend">发送</button>
+    </div>
+    <div class="tunefoot">
+      <span class="hint" id="chatHint">回答只依据本次生成的文件，不编造引脚；Enter 发送，Shift+Enter 换行</span>
+    </div>
+  </div>
+
   <footer>本地运行 · 模型调用走 .env 配置的接口 · 文件输出到 out/auto<br>
     服务在后台常驻，关掉这个页面不会停止；再次双击桌面图标即可重新打开</footer>
 </div>
@@ -450,6 +504,7 @@ btn.addEventListener("click", async () => {
   $("#runIcon").textContent = "⋯";
   $("#hint").textContent = "正在生成，请稍候";
   $("#resultCard").style.display = "none";
+  chatReset();          // 换了新板，上一块板的对话不能继续用
   logEl.innerHTML = "";
   lastLineCount = 0;
   sawVerdict = null;
@@ -954,6 +1009,7 @@ async function restoreVersion(id) {
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || "恢复失败");
+    chatReset();       // 回到旧版，对话里说的引脚已经不对了
     startPolling();
   } catch (err) {
     appendLog([{ t: String(err.message), cls: "bad" }]);
@@ -969,6 +1025,7 @@ async function loadParts() {
   const tb = $("#partsTable tbody");
   if (!comps.length) { $("#tuneCard").style.display = "none"; return; }
   $("#tuneCard").style.display = "block";
+  chatShow();        // 有设计了才显示「问 AI」，否则它没有可依据的事实
   tb.innerHTML = comps.map(c =>
     '<tr><td class="ref">' + escapeHtml(c.ref) + '</td>' +
     '<td><input data-ref="' + escapeHtml(c.ref) + '" data-orig="' + escapeHtml(c.value) +
@@ -995,6 +1052,7 @@ $("#tuneApply").addEventListener("click", async () => {
 
   $("#tuneApply").disabled = true;
   $("#resultCard").style.display = "none";
+  chatReset();
   logEl.innerHTML = "";
   lastLineCount = 0;
   sawVerdict = null;
@@ -1056,8 +1114,10 @@ const VERDICT_BADGE = {
 };
 
 function renderErc(d) {
+  lastErc = d;
   if (!d.total) {
     $("#ercBox").innerHTML = '<div class="erc-sum good">✓ 没有电气规则违规项，这块图干净。</div>';
+    chatSuggest();
     return;
   }
   const c = d.counts || { must_fix: 0, review: 0, allowed: 0 };
@@ -1066,6 +1126,8 @@ function renderErc(d) {
   let html = '<div class="erc-sum ' + cls + '"><div><b>' + mark + " 共 " + d.total + " 条</b> · " +
              "必改 " + c.must_fix + " · 待确认 " + c.review + " · 可悬空 " + c.allowed +
              '<div class="erc-verdict">' + escapeHtml(d.verdict) + "</div></div></div>";
+  html += '<div style="margin:8px 0 2px"><button class="ghost mini" data-ask-erc="1">' +
+          "让 AI 分析这份结果</button></div>";
 
   if (d.library) {
     const L = d.library;
@@ -1083,11 +1145,15 @@ function renderErc(d) {
     html += '<div class="erc-group">' + bc[1] + " " + rows.length + " 条</div>";
     for (const f of rows) {
       const where = f.pin ? f.ref + "." + f.pin : (f.ref || "—");
+      const ask = "为什么 " + where + (f.pin_name ? "（" + f.pin_name + "）" : "") +
+                  " 会被判成「" + bc[1] + "」？ERC 报的是 " + f.kind +
+                  "，请说清后果，并给出具体怎么改。";
       html += '<div class="erc-item"><div class="erc-line">' +
               '<span class="badge ' + bc[0] + '">' + bc[1] + "</span>" +
               '<span class="ename">' + escapeHtml(f.kind) + "</span>" +
               '<span class="ecount">' + escapeHtml(where) +
-              (f.pin_name ? " (" + escapeHtml(f.pin_name) + ")" : "") + "</span></div>" +
+              (f.pin_name ? " (" + escapeHtml(f.pin_name) + ")" : "") + "</span>" +
+              '<button class="ask" data-ask="' + escapeHtml(ask) + '">问 AI</button></div>' +
               '<div class="ewhy">' + escapeHtml(f.why) + "</div></div>";
     }
   }
@@ -1110,7 +1176,223 @@ function renderErc(d) {
             "下载完整报告 →</a></div>";
   }
   $("#ercBox").innerHTML = html;
+  chatSuggest();       // 建议问题跟着 ERC 结果变
 }
+
+// ---------- 问 AI ----------
+// 后端会把这次生成的器件、网络、ERC、DRC 一起塞进 system，模型只依据这些回答。
+// 前端只做三件事：发问题、按 SSE 一段段收字、把结果画成气泡。
+let chatBusy = false, chatAbort = null, chatHistory = [], lastErc = null;
+
+function chatShow() {
+  $("#chatCard").style.display = "block";
+  chatSuggest();     // 清空对话或重新生成后，建议问题要跟着回来
+}
+
+function chatCtxText(m) {
+  const bits = [];
+  if (m.board) bits.push(m.board);
+  if (m.parts) bits.push(m.parts + " 器件");
+  if (m.nets) bits.push(m.nets + " 网络");
+  bits.push(m.has_erc ? "ERC " + m.erc + " 条" : "还没跑 ERC");
+  if (m.drc) bits.push("DRC " + m.drc + " 条");
+  return "已带上：" + bits.join(" · ");
+}
+
+// 只认三种标记：**粗体**、`代码`、- 和 1. 列表。够用，也不会把模型输出的
+// 尖括号当成 HTML 注进页面（先转义再替换）。
+function mdLite(s) {
+  const esc = escapeHtml(s);
+  const inline = t => t
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>");
+  const out = [];
+  let list = "";
+  const close = () => { if (list) { out.push("</" + list + ">"); list = ""; } };
+  for (const raw of esc.split(/\r?\n/)) {
+    const line = raw.replace(/\s+$/, "");
+    let m;
+    if (/^\s*[-*•]\s+/.test(line)) {
+      if (list !== "ul") { close(); out.push("<ul>"); list = "ul"; }
+      out.push("<li>" + inline(line.replace(/^\s*[-*•]\s+/, "")) + "</li>");
+    } else if ((m = line.match(/^\s*(\d+)[.)]\s+(.*)$/))) {
+      // 带上 start：模型常在列表项之间空行，列表会被切开，不写 start 就全变成 1.
+      if (list !== "ol") { close(); out.push('<ol start="' + m[1] + '">'); list = "ol"; }
+      out.push("<li>" + inline(m[2]) + "</li>");
+    } else if (!line.trim()) {
+      // 空行不立刻收尾：模型常在列表项之间空行，收了会断成好几个列表
+    } else {
+      close();
+      out.push("<div>" + inline(line.replace(/^#+\s*/, "")) + "</div>");
+    }
+  }
+  close();
+  return out.join("");
+}
+
+function chatBubble(who, text) {
+  const el = document.createElement("div");
+  el.className = "msg " + who;
+  el.innerHTML = '<div class="who">' + (who === "me" ? "我" : "AI") + '</div><div class="bubble"></div>';
+  el.querySelector(".bubble").innerHTML = mdLite(text || "");
+  return el;
+}
+
+function scrollChat() {
+  const log = $("#chatLog");
+  log.scrollTop = log.scrollHeight;
+}
+
+// 从 ERC 那边点「问 AI」时卡片可能在屏幕外，滚过去再回答，否则像没反应
+function ensureChatVisible() {
+  const r = $("#chatCard").getBoundingClientRect();
+  if (r.top > window.innerHeight - 140 || r.bottom < 80) {
+    $("#chatCard").scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+}
+
+function chatSuggest() {
+  const qs = [];
+  if (lastErc && lastErc.counts && lastErc.counts.must_fix)
+    qs.push("ERC 里 " + lastErc.counts.must_fix + " 条必改分别是什么问题、怎么修？");
+  if (lastErc && lastErc.counts && lastErc.counts.review)
+    qs.push("「待确认」的那几条要不要管？");
+  qs.push("这块板整体是怎么工作的？");
+  qs.push("哪里最容易出错，答辩会问什么？");
+  $("#chatSug").innerHTML = qs.map(t =>
+    '<button class="ex" data-ask="' + escapeHtml(t) + '">' + escapeHtml(t) + "</button>").join("");
+}
+
+function setChatBtn(busy) {
+  const b = $("#chatSend");
+  b.textContent = busy ? "停止" : "发送";
+  b.classList.toggle("primary", !busy);
+  b.classList.toggle("ghost", busy);
+}
+
+async function askAI(question) {
+  const q = (question || "").trim();
+  if (!q || chatBusy) return;
+  chatShow();
+  ensureChatVisible();
+
+  const log = $("#chatLog");
+  log.appendChild(chatBubble("me", q));
+  const row = chatBubble("ai", "");
+  const body = row.querySelector(".bubble");
+  body.innerHTML = '<span class="cur"></span>';
+  log.appendChild(row);
+  scrollChat();
+
+  const history = chatHistory.slice(-6);   // 只带最近三轮，上下文已经够重了
+  chatHistory.push({ role: "user", content: q });
+  chatBusy = true;
+  setChatBtn(true);
+  chatAbort = new AbortController();
+
+  let acc = "", lastPaint = 0;
+  const paint = (force) => {
+    const now = performance.now();
+    if (!force && now - lastPaint < 60) return;
+    lastPaint = now;
+    body.innerHTML = mdLite(acc) + (force ? "" : '<span class="cur"></span>');
+    scrollChat();
+  };
+
+  try {
+    const r = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question: q, history }),
+      signal: chatAbort.signal,
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      throw new Error(d.error || ("HTTP " + r.status));
+    }
+
+    let buf = "";
+    const eat = (chunk) => {
+      buf += chunk;
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const raw = buf.slice(0, i).trim();
+        buf = buf.slice(i + 2);
+        if (!raw.startsWith("data: ")) continue;
+        let ev;
+        try { ev = JSON.parse(raw.slice(6)); } catch { continue; }
+        if (ev.type === "meta") {
+          $("#chatCtx").textContent = chatCtxText(ev.meta || {});
+        } else if (ev.type === "delta") {
+          acc += ev.text;
+          paint(false);
+        } else if (ev.type === "error") {
+          acc += (acc ? "\n\n" : "") + "⚠ " + ev.text;
+          paint(true);
+        }
+      }
+    };
+
+    if (r.body && r.body.getReader) {
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        eat(dec.decode(value, { stream: true }));
+      }
+      eat(dec.decode());
+    } else {
+      eat(await r.text());     // 老浏览器没有流式 body，退化成一次性显示
+    }
+  } catch (err) {
+    const stopped = err && err.name === "AbortError";
+    acc += (acc ? "\n\n" : "") + (stopped ? "（已停止）" : "⚠ " + String(err.message || err));
+  } finally {
+    paint(true);
+    chatHistory.push({ role: "assistant", content: acc });
+    chatBusy = false;
+    chatAbort = null;
+    setChatBtn(false);
+    scrollChat();
+  }
+}
+
+function doSend() {
+  const el = $("#chatIn");
+  const q = el.value.trim();
+  if (!q) return;
+  el.value = "";
+  askAI(q);
+}
+
+$("#chatSend").addEventListener("click", () => {
+  if (chatBusy) { if (chatAbort) chatAbort.abort(); return; }
+  doSend();
+});
+$("#chatIn").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); doSend(); }
+});
+function chatReset() {
+  chatHistory = [];
+  lastErc = null;
+  $("#chatLog").innerHTML = "";
+  $("#chatSug").innerHTML = "";
+  $("#chatCtx").textContent = "会带上这次生成的器件、网络、ERC 与 DRC 结果";
+}
+
+$("#chatClear").addEventListener("click", () => {
+  chatReset();
+  chatSuggest();
+});
+document.addEventListener("click", (e) => {
+  const ask = e.target.closest("[data-ask]");
+  if (ask) { askAI(ask.dataset.ask); return; }
+  if (e.target.closest("[data-ask-erc]")) {
+    askAI("请逐条分析这次 ERC 的结果：必改的每条是什么问题、会造成什么后果、具体怎么改；" +
+          "待确认的说明该不该动。");
+  }
+});
 
 // ---------- 小工具 ----------
 function escapeHtml(s) {

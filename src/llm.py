@@ -120,3 +120,55 @@ def chat_json(system: str, user: str, max_retries: int = 2) -> dict:
 def load_mock_netlist() -> dict:
     path = ROOT / "data" / "sample_netlist.json"
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def chat_stream(system: str, messages: list, temperature: float = 0.3,
+                max_tokens: int = 1200):
+    """流式对话：逐段 yield 文本增量，页面边收边显示。
+
+    和 chat_json 的区别是不要求 JSON、不重试——问答要的是先出字，
+    真出错就把异常抛给调用方，由页面显示成一条错误气泡。
+    """
+    from src import settings
+
+    if is_mock():
+        raise LLMError("当前是 mock 模式（PCB_AGENT_MOCK=1），没有真实模型可用。"
+                       "去掉这个环境变量再试。")
+
+    api_key = settings.llm_api_key()
+    if settings.is_placeholder(api_key):
+        raise LLMError("还没有配置模型密钥。打开项目根目录的 .env，"
+                       "填上 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL，保存后重开服务。")
+
+    try:
+        from openai import OpenAI  # type: ignore
+    except ImportError as exc:
+        raise LLMError("没装 openai 库，执行 pip install -r requirements.txt") from exc
+
+    base = settings.llm_base_url()
+    if not base:
+        raise LLMError("LLM_BASE_URL 是空的，.env 里要写成 https://api.deepseek.com/v1 这种形式。")
+
+    client = OpenAI(api_key=api_key, base_url=base)
+    try:
+        stream = client.chat.completions.create(
+            model=settings.llm_model(),
+            messages=[{"role": "system", "content": system}] + list(messages),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise LLMError(
+            "调用模型失败：%s\n       检查 .env 里的 LLM_BASE_URL / LLM_MODEL / LLM_API_KEY。"
+            % str(exc)[:300]
+        ) from exc
+
+    for chunk in stream:
+        choices = getattr(chunk, "choices", None)
+        if not choices:
+            continue
+        delta = getattr(choices[0], "delta", None)
+        piece = getattr(delta, "content", None) if delta else None
+        if piece:
+            yield piece
