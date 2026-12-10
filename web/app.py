@@ -36,6 +36,7 @@ PORT_DEFAULT = 8765
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import erc_fix  # noqa: E402  （ERC 反馈闭环：网表补丁）
 import erc_report  # noqa: E402  （ERC 检查逻辑与命令行共用一份）
 import sch_marks  # noqa: E402  （ERC 问题点 -> 原理图坐标）
 from src import kicad_env, llm, netlist_check, winproc  # noqa: E402
@@ -663,6 +664,139 @@ def run_revise(instruction: str, changes: list) -> None:
     _save_state()
 
 
+# ---------- ERC 反馈闭环 ----------
+# ERC 发现问题 → 模型给网表补丁 → 校验 → 重建 → 再跑 ERC 用数据验收。
+# 只修「必改」；「待确认」要人判断，不自动动。
+def _erc_plan() -> dict:
+    """补丁预览：模型出方案 + 校验 + 换算成人话，但不落盘。"""
+    net = _current_netlist()
+    if net is None:
+        return {"ok": False, "error": "还没有设计，先生成一块板"}
+    try:
+        data = json.loads(net.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": "网表读不出来：%s" % str(exc)[:200]}
+
+    findings = erc_fix.load_findings(net)
+    must = [f for f in findings if f["verdict"] == "must_fix"]
+    if not must:
+        return {"ok": False, "error": "没有必改项，不需要修"}
+
+    res = erc_fix.plan(data, findings)
+    if not res.get("ok"):
+        return {"ok": False, "error": res.get("error") or "生成补丁失败"}
+
+    good, bad = erc_fix.validate(data, res["ops"])
+    if not good:
+        return {"ok": False, "error": "模型给的补丁一条都没通过校验", "rejected": bad}
+    _, changes = erc_fix.apply(data, good)
+    return {"ok": True, "ops": good, "rejected": bad, "changes": changes,
+            "summary": res.get("summary", ""), "must": len(must),
+            "pending": res.get("pending", 0), "board": _board_of(net)}
+
+
+def _rollback(board: str) -> None:
+    """取回最近一档快照（就是修复前那一档）的网表并重建。"""
+    vers = _versions(board)
+    if not vers:
+        _emit("  [WARN] 没有可回滚的快照")
+        return
+    src = VERSIONS / board / vers[0]["id"]
+    net = next(src.glob("*_netlist.json"), None)
+    if net is None:
+        _emit("  [WARN] 快照里没有网表")
+        return
+    (OUT / net.name).write_bytes(net.read_bytes())
+    _emit("  [回滚] 已取回 %s" % vers[0]["id"])
+    _run_rebuild(OUT / net.name)
+
+
+def run_erc_fix(ops: list) -> None:
+    """应用补丁 → 重建 → 重跑 ERC，改坏了自动回滚。
+
+    整个「写网表 + rebuild + ERC」交给 scripts/erc_apply.py 一次跑完：
+    服务进程每 spawn 一次就消耗一次子进程配额（这台机器上很有限），
+    拆成两次会在用户连续操作几次之后直接报「退出码 5」。
+    """
+    started = time.time()
+    if _over_quota():
+        return
+    with LOCK:
+        STATE.update(state="running", requirement="按 ERC 建议修复", lines=[],
+                     started=started, finished=0.0, artifacts=[], error="")
+    ok = False
+    board = ""
+    ops_file = OUT / "_erc_ops.json"
+    try:
+        net = _current_netlist()
+        if net is None:
+            raise RuntimeError("还没有设计，先生成一块板")
+        board = _board_of(net)
+
+        good, bad = erc_fix.validate(json.loads(net.read_text(encoding="utf-8")), ops)
+        for msg in bad:
+            _emit("  [跳过] " + msg)
+        if not good:
+            raise RuntimeError("补丁没有一条通过校验：%s" % ("；".join(bad)[:200] or "空补丁"))
+
+        _snapshot(board, "ERC 修复前")
+        ops_file.write_text(json.dumps(good, ensure_ascii=False), encoding="utf-8")
+
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUNBUFFERED"] = "1"
+        proc = subprocess.run(
+            [_py(), str(ROOT / "scripts" / "erc_apply.py"), str(net)],
+            cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", env=env, **winproc.hidden(),
+        )
+
+        result = None
+        for line in (proc.stdout or "").splitlines():
+            if line.startswith("RESULT "):
+                try:
+                    result = json.loads(line[7:])
+                except json.JSONDecodeError:
+                    result = None
+            else:
+                _emit(line)
+        if proc.returncode == 5:
+            _emit("[FAIL] " + _spawn_hint())
+        if result is None:
+            tail = (proc.stderr or "").strip().splitlines()[-6:]
+            for line in tail:
+                _emit("  " + line)
+            raise RuntimeError("修复脚本没有返回结果（退出码 %s）" % proc.returncode)
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error") or "修复失败")
+
+        before = int(result.get("before", -1))
+        after = int(result.get("after", -1))
+        if before >= 0 and after > before:
+            _emit("[WARN] 必改数反而变多（%d → %d），自动回滚" % (before, after))
+            _rollback(board)
+            raise RuntimeError("这次修改让问题变多，已回滚到修改前")
+        ok = True
+    except Exception as exc:  # noqa: BLE001
+        with LOCK:
+            if not STATE["error"]:
+                STATE["error"] = str(exc)
+    finally:
+        try:
+            ops_file.unlink()
+        except OSError:
+            pass
+
+    arts = _collect_artifacts(started)
+    with LOCK:
+        STATE["artifacts"] = arts
+        STATE["finished"] = time.time()
+        STATE["state"] = "done" if ok and arts else "error"
+        if STATE["state"] == "error" and not STATE["error"]:
+            STATE["error"] = "修复后没有产物，请看日志"
+    _save_state()
+
+
 # ---------- 问 AI：把本次生成的实况拼成事实清单 ----------
 # 原则：喂给模型的每一条都来自磁盘上的产物，不让它「凭印象」说引脚。
 CHAT_SYSTEM = """你是 PCB Agent 的硬件评审助手，服务对象是做课程大作业的学生。
@@ -1014,6 +1148,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(res, 500)
             res["report_url"] = "/api/file?name=%s" % quote(res["report"])
             return self._json(res)
+
+        if parsed.path == "/api/erc-plan":
+            return self._json(_erc_plan())
+
+        if parsed.path == "/api/erc-fix":
+            with LOCK:
+                if STATE["state"] == "running":
+                    return self._json({"error": "正在忙，等这一轮结束"}, 409)
+            ops = data.get("ops") or []
+            if not isinstance(ops, list) or not ops:
+                return self._json({"error": "没有要应用的改动"}, 400)
+            threading.Thread(target=run_erc_fix, args=(ops,), daemon=True).start()
+            return self._json({"ok": True})
 
         if parsed.path == "/api/chat":
             question = (data.get("question") or "").strip()

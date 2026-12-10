@@ -240,6 +240,15 @@
   }
   .erc-item .ask:hover{border-color:#c7d2fe;background:#f5f8ff;color:var(--accent-2)}
 
+  /* ERC 修复补丁预览 */
+  .fixbox{border:1px solid #dbe6ff;background:#f7faff;border-radius:10px;padding:12px 14px;margin-top:10px}
+  .fixhead{font-weight:650;font-size:13px;margin-bottom:5px}
+  .fixsum{color:var(--muted);font-size:12.5px;line-height:1.6;margin-bottom:8px}
+  .fixlist{margin:0 0 9px;padding-left:18px}
+  .fixlist li{margin:3px 0;font-family:var(--mono);font-size:12.5px;color:#334155}
+  .fixrej{color:var(--bad);font-size:12px;margin-bottom:8px;line-height:1.6}
+  .fixact{display:flex;gap:8px;align-items:center}
+
   /* ---------- 图片查看器：滚轮缩放 + 拖动平移 ---------- */
   .viewer{
     position:relative;overflow:hidden;margin-top:14px;
@@ -357,6 +366,7 @@
       <span class="hint" id="ercHint">查空脚、电源未驱动、标签悬空等电气问题</span>
     </div>
     <div id="ercBox"></div>
+    <div id="ercFixBox"></div>
     <div class="files" id="files"></div>
   </div>
 
@@ -668,6 +678,12 @@ function showResult(d) {
   loadVersions();
   loadPcb();
   loadSch();
+
+  // 刚做完 ERC 修复：立刻重跑一次检查，让人直接看到必改数有没有归零
+  if (autoErcAfterFix) {
+    autoErcAfterFix = false;
+    if (currentSch) $("#ercBtn").click();
+  }
 }
 
 // ---------- 图纸查看器 ----------
@@ -1076,6 +1092,8 @@ $("#tuneApply").addEventListener("click", async () => {
 });
 
 // ---------- ERC 电气检查 ----------
+let ercPlan = null, autoErcAfterFix = false;
+
 $("#ercBtn").addEventListener("click", async () => {
   if (!currentSch) return;
   const btn = $("#ercBtn");
@@ -1115,6 +1133,8 @@ const VERDICT_BADGE = {
 
 function renderErc(d) {
   lastErc = d;
+  ercPlan = null;
+  $("#ercFixBox").innerHTML = "";     // 新结果出来，上一份补丁作废
   if (!d.total) {
     $("#ercBox").innerHTML = '<div class="erc-sum good">✓ 没有电气规则违规项，这块图干净。</div>';
     chatSuggest();
@@ -1126,8 +1146,10 @@ function renderErc(d) {
   let html = '<div class="erc-sum ' + cls + '"><div><b>' + mark + " 共 " + d.total + " 条</b> · " +
              "必改 " + c.must_fix + " · 待确认 " + c.review + " · 可悬空 " + c.allowed +
              '<div class="erc-verdict">' + escapeHtml(d.verdict) + "</div></div></div>";
-  html += '<div style="margin:8px 0 2px"><button class="ghost mini" data-ask-erc="1">' +
-          "让 AI 分析这份结果</button></div>";
+  html += '<div style="margin:8px 0 2px;display:flex;gap:8px;flex-wrap:wrap">' +
+          '<button class="ghost mini" data-ask-erc="1">让 AI 分析这份结果</button>' +
+          (c.must_fix ? '<button class="ghost mini" data-erc-fix="1">按 AI 建议修复 ' +
+                        c.must_fix + " 条必改</button>" : "") + "</div>";
 
   if (d.library) {
     const L = d.library;
@@ -1178,6 +1200,78 @@ function renderErc(d) {
   $("#ercBox").innerHTML = html;
   chatSuggest();       // 建议问题跟着 ERC 结果变
 }
+
+// ---------- ERC 反馈闭环 ----------
+// ERC 发现问题 → 模型给网表补丁 → 人看一眼确认 → 重建 → 再跑 ERC，用必改数验收。
+// 只修「必改」；「待确认」要人判断，不自动动。
+async function askErcFix() {
+  const box = $("#ercFixBox");
+  box.innerHTML = '<div class="fixbox"><div class="fixsum">' +
+                  "正在让 AI 读 ERC 结果并生成补丁（约 10 秒）…</div></div>";
+  try {
+    const r = await fetch("/api/erc-plan", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || "生成补丁失败");
+    ercPlan = d;
+    renderPlan(d);
+  } catch (err) {
+    box.innerHTML = '<div class="fixbox"><div class="fixrej">' +
+                    escapeHtml(String(err.message)) + "</div></div>";
+  }
+}
+
+function renderPlan(d) {
+  let html = '<div class="fixbox"><div class="fixhead">AI 给出 ' + d.ops.length +
+             " 处网表改动（当前必改 " + d.must + " 条）</div>";
+  if (d.summary) html += '<div class="fixsum">' + escapeHtml(d.summary) + "</div>";
+  html += '<ul class="fixlist">' +
+          d.changes.map(c => "<li>" + escapeHtml(c) + "</li>").join("") + "</ul>";
+  if (d.rejected && d.rejected.length) {
+    html += '<div class="fixrej">另有 ' + d.rejected.length + " 条被校验拦下：" +
+            escapeHtml(d.rejected.join("；")) + "</div>";
+  }
+  html += '<div class="fixact">' +
+          '<button class="primary mini" data-fix-apply="1">应用并重建</button>' +
+          '<button class="ghost mini" data-fix-cancel="1">取消</button>' +
+          '<span class="hint">改坏了会自动回滚，动手前也会先存一档版本</span></div></div>';
+  $("#ercFixBox").innerHTML = html;
+}
+
+async function applyErcFix() {
+  if (!ercPlan) return;
+  $("#ercFixBox").innerHTML = '<div class="fixbox"><div class="fixsum">' +
+                              "正在应用补丁并重建原理图与 PCB……</div></div>";
+  try {
+    const r = await fetch("/api/erc-fix", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ops: ercPlan.ops })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "启动失败");
+    autoErcAfterFix = true;
+    ercPlan = null;
+    logEl.innerHTML = "";
+    lastLineCount = 0;
+    sawVerdict = null;
+    setSteps(4);
+    startPolling();
+  } catch (err) {
+    $("#ercFixBox").innerHTML = '<div class="fixbox"><div class="fixrej">' +
+                                escapeHtml(String(err.message)) + "</div></div>";
+  }
+}
+
+document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-erc-fix]")) { askErcFix(); return; }
+  if (e.target.closest("[data-fix-apply]")) { applyErcFix(); return; }
+  if (e.target.closest("[data-fix-cancel]")) {
+    ercPlan = null;
+    $("#ercFixBox").innerHTML = "";
+  }
+});
 
 // ---------- 问 AI ----------
 // 后端会把这次生成的器件、网络、ERC、DRC 一起塞进 system，模型只依据这些回答。

@@ -105,6 +105,31 @@ python scripts/erc_report.py out/auto/Board.kicad_sch          # 人读版
 python scripts/erc_report.py out/auto/Board.kicad_sch --json   # 给程序读
 ```
 
+## ERC 反馈闭环：查出来之后能修
+
+只报问题不给修法，链路是断的。ERC 卡片上有一个 **「按 AI 建议修复 N 条必改」**：
+
+1. 模型读网表和必改项，输出**网表级**补丁（`{"op":"connect","ref":"U2","pin":"5","net":"USB_D_PLUS"}`）；
+2. 服务端逐条校验——引脚必须真实存在、不能把电源接到地、`connect` 会自动把该脚从原网络摘下来；
+3. 页面先给**补丁预览**（改哪几处、每处修的是哪条），点「应用并重建」才动手；
+4. 重建原理图与 PCB，**再跑一次 ERC**，用必改数的变化验收：`必改 3 → 0，修好了`；
+5. 改坏了（必改数反而变多）自动回滚到动手前那一档。
+
+只修「必改」不修「待确认」——后者是设计取舍，模型判断不了。实测它会把 CH340G 的
+`V3`（内部 3.3V 输出）直接接到 GND 来消掉提示，那是短路，所以这一类强制留给人。
+
+模型只能改连接，加不了器件。遇到「必须串限流电阻」这种，它会在 summary 里写明妥协
+（例如「D2 阳极直接接 VCC 会常亮，正确做法是串电阻，但需要新增器件」）。
+
+```bash
+python scripts/erc_fix.py out/auto/Board_netlist.json --plan    # 只看补丁，不落盘
+python scripts/erc_fix.py out/auto/Board_netlist.json --apply   # 写回网表（留 .bak）
+python scripts/erc_apply.py out/auto/Board_netlist.json         # 应用+重建+复查（网页用这个）
+```
+
+「写网表 + 重建 + 复查」合成一个脚本，是为了少一次子进程：这台机器上服务进程能
+spawn 的次数有限（见 `src/winproc.py`），拆成两步会在连续操作几次后报「退出码 5」。
+
 ## 生成完之后改参数
 
 页面最下面的「微调参数」区，两种改法可以混用：
@@ -143,9 +168,8 @@ python scripts/erc_report.py out/auto/Board.kicad_sch --json   # 给程序读
 > 经 wscript 启动的进程会被放进它的 job 里，在 job 里连子进程都创建不了，
 > 第一次生成就会失败（`kicad-cli` 和 `pcbnew` 全部返回 5）。
 
-> 桌面快捷方式直接指向 `pythonw.exe`，**不要**经过 `.vbs`/`wscript` ——
-> 经 wscript 启动的进程会被放进它的 job 里，在 job 里连子进程都创建不了，
-> 第一次生成就会失败（`kicad-cli` 和 `pcbnew` 全部返回 5）。
+「按 ERC 建议修复」也占一次配额（它内部要跑 rebuild + ERC），所以它算在同一个
+5 次计数里；跑满后同样会提前拦住并提示重启。
 
 服务在后台常驻，关掉浏览器不会停它；再次双击图标只会把页面重新打开（不会起第二个服务）。
 要彻底停掉，重启电脑或在任务管理器里结束 `pythonw.exe` 即可。
@@ -286,7 +310,7 @@ pcb-agent/
 │   ├── pcb_layout.py        # 聚类摆放
 │   ├── pcb_router.py        # 两层 A* 布线
 │   ├── pin_rules.py         # ERC 规则库加载与判定
-│   └── winproc.py           # 子进程不弹窗（CREATE_NO_WINDOW）
+│   └── winproc.py           # 子进程不弹窗（STARTUPINFO + SW_HIDE）
 ├── scripts/
 │   ├── env_check.py         # 环境自检（W1 核心工具）
 │   ├── hello_kicad.py       # KiCad 接口连通性测试
@@ -299,6 +323,8 @@ pcb-agent/
 │   ├── pcb_marks.py         # ERC 问题点 → PCB 焊盘坐标（需 pcbnew）
 │   ├── sch_marks.py         # ERC 问题点 → 原理图坐标（纯 Python，无需 pcbnew）
 │   ├── erc_report.py        # ERC 检查 + 规则库判定（必改/待确认/可悬空）
+│   ├── erc_fix.py           # ERC 必改项 -> 网表补丁（模型出方案 + 严格校验）
+│   ├── erc_apply.py         # 应用补丁 + 重建 + 复查（一次 spawn 跑完）
 │   ├── revise.py            # 第 5 步：一句话改设计并重新生成
 │   ├── rebuild.py           # 改参数后从网表重建全部产物
 │   ├── offline_run.py       # 无密钥时的人工中转流程
