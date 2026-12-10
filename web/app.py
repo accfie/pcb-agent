@@ -81,6 +81,38 @@ def _py() -> str:
     return str(venv) if venv.exists() else sys.executable
 
 
+def _pyw() -> str:
+    """无控制台的解释器：重启自己时用它，免得闪黑框。"""
+    venv = ROOT / ".venv" / "Scripts" / "pythonw.exe"
+    return str(venv) if venv.exists() else _py()
+
+
+def _restart_soon() -> None:
+    """重启自己：先拉起新进程，再退出，把端口让出去。
+
+    为什么需要它：旧进程占着 8765 时，用户双击图标是**重启不了的** ——
+    新进程一看「已经有服务在跑」就直接退出，页面还是旧的。所以必须由旧进程
+    主动让位，这也是「重启也没用」的真正原因。
+    """
+    time.sleep(0.6)                     # 先把 HTTP 响应发回去，别让页面等超时
+    try:
+        # 用 ShellExecute 而不是 subprocess：前者由资源管理器（shell）去创建进程，
+        # 新进程既不在本进程的作业对象里，也不继承本进程的句柄。用 Popen 拉起来的
+        # 新进程会继承旧进程的作业/句柄状态，实测照样「跑不了子进程」。
+        import ctypes
+
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None, "open", _pyw(), '"%s"' % (ROOT / "web" / "app.py"), str(ROOT), 0)
+        if rc <= 32:
+            raise OSError("ShellExecuteW 返回 %d" % rc)
+    except Exception as exc:  # noqa: BLE001
+        # 拉不起来就**不要退出**：服务活着用户还能继续用，退出了页面就彻底打不开
+        print("[restart] 拉起新进程失败：%r" % (exc,), flush=True)
+        return
+    time.sleep(0.6)
+    os._exit(0)                         # 不走清理：新进程会接着用同一份产物
+
+
 def _collect_artifacts(since: float) -> list:
     """取本次运行产生的文件（按修改时间过滤）。"""
     if not OUT.is_dir():
@@ -1180,6 +1212,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "问题太长了，请控制在 1000 字以内"}, 400)
             return self._chat_sse(question, data.get("history") or [])
 
+        if parsed.path == "/api/restart":
+            with LOCK:
+                if STATE["state"] == "running":
+                    return self._json({"error": "正在跑任务，等这一轮结束再重启"}, 409)
+            threading.Thread(target=_restart_soon, daemon=True).start()
+            return self._json({"ok": True})
+
         if parsed.path == "/api/reset":
             with LOCK:
                 if STATE["state"] == "running":
@@ -1220,11 +1259,13 @@ def main() -> int:
     print("[boot] pid=%d argv=%s" % (os.getpid(), " ".join(sys.argv[1:])))
     _load_state()
 
-    # 已经有服务：可能是上一次重启时旧进程还没退干净，等一等再判断
-    for attempt in range(4):
+    # 已经有服务：可能是上一次重启时旧进程还没退干净，等一等再判断。
+    # 等 15 秒而不是 4 秒：重启时新进程是先起来、旧进程随后 os._exit，
+    # 旧进程要等 HTTP 响应发完才让位，4 秒经常不够，表现就是「重启后页面打不开」。
+    for attempt in range(15):
         if not _already_running(PORT_DEFAULT):
             break
-        print("[boot] %d 上还有旧服务，等 1 秒再看（%d/4）" % (PORT_DEFAULT, attempt + 1))
+        print("[boot] %d 上还有旧服务，等 1 秒再看（%d/15）" % (PORT_DEFAULT, attempt + 1))
         time.sleep(1.0)
     else:
         print("[boot] 旧服务一直没退，本进程退出（不影响正在跑的那个）")

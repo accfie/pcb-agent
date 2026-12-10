@@ -446,7 +446,9 @@
   </div>
 
   <footer>本地运行 · 模型调用走 .env 配置的接口 · 文件输出到 out/auto<br>
-    服务在后台常驻，关掉这个页面不会停止；再次双击桌面图标即可重新打开</footer>
+    服务在后台常驻，关掉这个页面不会停止；要重启就点
+    <button class="ghost mini" id="restartBtn" style="padding:2px 8px;font-size:11.5px;vertical-align:1px">重启服务</button>
+    —— 直接双击桌面图标是重启不了的，旧进程还占着端口</footer>
 </div>
 
 <script>
@@ -1486,6 +1488,19 @@ document.addEventListener("click", (e) => {
     askAI("请逐条分析这次 ERC 的结果：必改的每条是什么问题、会造成什么后果、具体怎么改；" +
           "待确认的说明该不该动。");
   }
+});
+
+// ---------- 重启服务 ----------
+// 旧进程占着端口时，双击桌面图标只会把旧页面再打开一次，所以得由服务自己让位。
+$("#restartBtn").addEventListener("click", async () => {
+  const b = $("#restartBtn");
+  if (!confirm("重启服务？正在跑的任务会被中断；产物和版本都在磁盘上，不会丢。")) return;
+  b.disabled = true;
+  b.textContent = "重启中…";
+  try {
+    await fetch("/api/restart", { method: "POST" });
+  } catch (_) { /* 进程退出时连接会被掐断，正常 */ }
+  setTimeout(() => location.reload(), 3500);
 });
 
 // ---------- 小工具 ----------
