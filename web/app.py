@@ -43,13 +43,23 @@ from src import kicad_env, llm, netlist_check, winproc  # noqa: E402
 
 # pythonw.exe 没有控制台，sys.stdout / sys.stderr 是 None，任何 print 都会直接抛
 # AttributeError 把服务打死。有控制台就照常打印，没有就写日志文件，出问题还能翻。
+#
+# 这里必须用 os.dup2 真正把 **文件描述符 1/2** 指到日志上，而不只是替换 sys.stdout：
+# 子进程继承的是 OS 句柄，pythonw 下 fd 1/2 是无效的，继承过去会让 CreateProcess
+# 直接失败（返回 5），表现就是「第一次 kicad-cli 之后再也起不了子进程」。
 if sys.stdout is None or sys.stderr is None:
     _LOG = ROOT / "out" / "web.log"
     _LOG.parent.mkdir(parents=True, exist_ok=True)
+    _fh = open(_LOG, "a", encoding="utf-8", buffering=1)
+    try:
+        os.dup2(_fh.fileno(), 1)
+        os.dup2(_fh.fileno(), 2)
+    except OSError:
+        pass
     if sys.stdout is None:
-        sys.stdout = open(_LOG, "a", encoding="utf-8", buffering=1)
+        sys.stdout = _fh
     if sys.stderr is None:
-        sys.stderr = open(_LOG, "a", encoding="utf-8", buffering=1)
+        sys.stderr = _fh
 
 # 全局运行状态（单任务，够用）
 STATE = {
@@ -212,14 +222,14 @@ def _load_state() -> None:
 
 
 def _spawn_hint() -> str:
-    return ("本机环境限制：这个服务进程已经跑过几次 PCB 生成，无法再启动子进程。"
-            "请双击桌面上的 PCB Agent 图标重启服务（结果已保存，不会丢），然后重试。")
+    return ("这个服务进程启动子进程失败了。请双击桌面上的 PCB Agent 图标重启服务"
+            "（结果已保存，不会丢），然后重试。")
 
 
-# 实测：改成 STARTUPINFO 隐藏窗口（而不是 CREATE_NO_WINDOW）之后，一个服务进程
-# 能连续跑 5 次任务（之前只有 2 次）。第 6 次开始仍可能创建不了子进程，所以留
-# 一次余量提前拦住，别让用户等 20 秒才看到失败。
-MAX_TASKS_PER_PROCESS = 5
+# 根因已修（见 src/winproc.py：pythonw 下必须给子进程 stdin=DEVNULL，否则跑完
+# 一次 kicad-cli 之后就再也 CreateProcess 不了）。修完实测同一进程连跑 8 次 ERC
+# 全正常，所以上限从 5 提到 30 —— 留个保险丝，避免真出别的问题时无限累积。
+MAX_TASKS_PER_PROCESS = 30
 
 
 def _over_quota() -> bool:

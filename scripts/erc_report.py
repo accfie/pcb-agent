@@ -145,8 +145,7 @@ def analyze(sch: Path) -> dict:
     if report.stat().st_mtime <= before:
         return {
             "ok": False,
-            "error": "ERC 没有真正执行（退出码 %s）。这台机器上服务进程跑过几次 PCB 生成后"
-                     "就无法再启动子进程，请双击桌面图标重启服务后重试。"
+            "error": "ERC 没有真正执行（退出码 %s）。请双击桌面图标重启服务后重试。"
                      % proc.returncode,
         }
 

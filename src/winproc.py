@@ -33,6 +33,11 @@ def hidden() -> dict:
     创建子进程的能力 —— 之后任何 subprocess 都返回 5 且零输出。STARTUPINFO
     是"照常创建控制台，但把窗口藏起来"，行为正常得多。
 
+    另外必须显式 `stdin=DEVNULL`：pythonw 拉起的服务进程没有有效 stdin，
+    默认继承它去 CreateProcess，第一次跑完（kicad-cli 会关掉继承来的句柄）
+    之后每次都是 ERROR_ACCESS_DENIED(5)。实测加上这一条，同一个服务进程
+    连跑 3 次 ERC 全部正常，不加则第 2 次必失败。
+
     网页服务里启动子进程统一用这个；一次性脚本用 no_window() 就够了。
     """
     if os.name != "nt":
@@ -40,4 +45,4 @@ def hidden() -> dict:
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = subprocess.SW_HIDE
-    return {"startupinfo": si}
+    return {"startupinfo": si, "stdin": subprocess.DEVNULL}

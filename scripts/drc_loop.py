@@ -56,7 +56,7 @@ def build(netlist: Path, out_pcb: Path, clear: float, track: float) -> int:
     proc = subprocess.run(
         [str(kpy), str(ROOT / "scripts" / "netlist_to_pcb.py"), str(netlist), str(out_pcb)],
         cwd=str(ROOT), capture_output=True, text=True,
-        encoding="utf-8", errors="replace", env=env, **winproc.no_window(),
+        encoding="utf-8", errors="replace", env=env, **winproc.hidden(),
     )
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
@@ -74,7 +74,7 @@ def run_drc(pcb: Path, report: Path) -> tuple:
         report.unlink()
     subprocess.run(
         [str(cli), "pcb", "drc", "--output", str(report), str(pcb)],
-        capture_output=True, **winproc.no_window(),
+        capture_output=True, **winproc.hidden(),
     )
     if not report.exists():
         return -1, -1
