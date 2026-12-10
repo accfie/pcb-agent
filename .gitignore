@@ -26,3 +26,6 @@ _autosave-*
 .idea/
 Thumbs.db
 desktop.ini
+
+# PPT 工具日志
+.slidep/
