@@ -1223,6 +1223,7 @@ async function askErcFix() {
     });
     const d = await r.json();
     if (!r.ok || !d.ok) { renderReject(d); return; }
+    ercReject = null;
     ercPlan = d;
     renderPlan(d);
   } catch (err) {
