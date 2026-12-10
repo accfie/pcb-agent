@@ -247,6 +247,13 @@
   .fixlist{margin:0 0 9px;padding-left:18px}
   .fixlist li{margin:3px 0;font-family:var(--mono);font-size:12.5px;color:#334155}
   .fixrej{color:var(--bad);font-size:12px;margin-bottom:8px;line-height:1.6}
+  .fixlist.fixbad li{color:var(--bad);background:#fff5f5;border-left:2px solid #f0b4b4;
+    padding:3px 8px;margin:4px 0;list-style:none;border-radius:0 4px 4px 0;margin-left:-18px}
+  /* 兜底建议是整句中文，不能用等宽字体（中文会被拉开） */
+  .fixadv{margin:0 0 9px;padding-left:0;list-style:none}
+  .fixadv li{margin:5px 0;font-size:12.5px;line-height:1.65;color:#334155}
+  .fixadv code{font-family:var(--mono);font-size:12px;background:#eef2ff;color:#3730a3;
+    padding:1px 5px;border-radius:4px;margin-right:2px}
   .fixact{display:flex;gap:8px;align-items:center}
 
   /* ---------- 图片查看器：滚轮缩放 + 拖动平移 ---------- */
@@ -1094,7 +1101,7 @@ $("#tuneApply").addEventListener("click", async () => {
 });
 
 // ---------- ERC 电气检查 ----------
-let ercPlan = null, autoErcAfterFix = false;
+let ercPlan = null, ercReject = null, autoErcAfterFix = false;
 
 $("#ercBtn").addEventListener("click", async () => {
   if (!currentSch) return;
@@ -1215,13 +1222,41 @@ async function askErcFix() {
       method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
     });
     const d = await r.json();
-    if (!r.ok || !d.ok) throw new Error(d.error || "生成补丁失败");
+    if (!r.ok || !d.ok) { renderReject(d); return; }
     ercPlan = d;
     renderPlan(d);
   } catch (err) {
     box.innerHTML = '<div class="fixbox"><div class="fixrej">' +
                     escapeHtml(String(err.message)) + "</div></div>";
   }
+}
+
+// 补丁不可用：把被拒原因和「手动怎么改」摆出来，而不是只丢一句「失败」
+function renderReject(d) {
+  ercReject = d;
+  const n = (d.fallback || []).length;
+  const title = d.unfixable
+    ? (n > 1 ? "这几个问题" : "这个问题") + "改网表解决不了"
+    : "AI 给的补丁没通过校验" + (d.retried ? "（已自动重试一次）" : "");
+  let html = '<div class="fixbox"><div class="fixhead">' + title + "</div>";
+  if (d.error && d.error !== "AI 给的补丁一条都没通过校验") {
+    html += '<div class="fixsum">' + escapeHtml(d.error) + "</div>";
+  }
+  if (d.rejected && d.rejected.length) {
+    html += '<ul class="fixlist fixbad">' +
+            d.rejected.slice(0, 12).map(x => "<li>" + escapeHtml(x) + "</li>").join("") +
+            "</ul>";
+  }
+  if (d.fallback && d.fallback.length) {
+    html += '<div class="fixsum" style="margin-top:10px">这些只能手动改：</div>' +
+            '<ul class="fixadv">' + d.fallback.map(f =>
+              "<li><code>" + escapeHtml(f.where) + "</code> " +
+              escapeHtml(f.advice) + "</li>").join("") + "</ul>";
+  }
+  html += '<div class="fixact">' +
+          '<button class="ghost mini" data-fix-ask="1">去问 AI 怎么改</button>' +
+          '<button class="ghost mini" data-fix-cancel="1">知道了</button></div></div>';
+  $("#ercFixBox").innerHTML = html;
 }
 
 function renderPlan(d) {
@@ -1269,6 +1304,14 @@ async function applyErcFix() {
 document.addEventListener("click", (e) => {
   if (e.target.closest("[data-erc-fix]")) { askErcFix(); return; }
   if (e.target.closest("[data-fix-apply]")) { applyErcFix(); return; }
+  if (e.target.closest("[data-fix-ask]")) {
+    // 补丁不可用时，把问题原样交给问 AI：那边有完整上下文，可以逐条讲怎么连
+    const rej = (ercReject && ercReject.rejected) || [];
+    askAI("刚才 AI 生成的网表补丁没通过校验" +
+          (rej.length ? "，被拒原因：" + rej.slice(0, 8).join("；") : "") +
+          "。请逐条告诉我这些必改项在 KiCad 里具体该怎么连：改哪个器件的第几脚、连到哪个网络，为什么。");
+    return;
+  }
   if (e.target.closest("[data-fix-cancel]")) {
     ercPlan = null;
     $("#ercFixBox").innerHTML = "";

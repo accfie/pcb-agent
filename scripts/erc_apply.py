@@ -69,7 +69,7 @@ def main() -> int:
             before = -1
     print("修复前：必改 %s" % (before if before >= 0 else "未知"))
 
-    good, bad = erc_fix.validate(data, ops)
+    good, bad, _stats = erc_fix.validate(data, ops)
     for msg in bad:
         print("  [跳过] %s" % msg)
     if not good:

@@ -77,8 +77,11 @@ def load_findings(net_path: Path) -> list:
     return [f for f in findings if f["verdict"] in ("must_fix", "review")]
 
 
-def build_prompt(data: dict, findings: list) -> str:
-    """只给模型必要的信息：完整网络表 + 问题涉及器件的引脚名。"""
+def build_prompt(data: dict, findings: list, retry: tuple | None = None) -> str:
+    """只给模型必要的信息：完整网络表 + 问题涉及器件的引脚表。
+
+    retry 是上一轮的 (ops, 被拒原因)，只在重试时传。
+    """
     comps = {c.get("ref"): c for c in data.get("components") or []}
     refs = {f["ref"] for f in findings if f.get("ref")}
 
@@ -87,14 +90,18 @@ def build_prompt(data: dict, findings: list) -> str:
         nodes = ", ".join("%s.%s" % (x.get("ref"), x.get("pin")) for x in n.get("nodes") or [])
         lines.append("  %s: %s" % (n.get("name"), nodes))
 
-    lines.append("\n【问题涉及器件的引脚名】")
+    # 引脚号与引脚名一起给：模型最常见的错误就是把引脚名（V3）当引脚号写进 pin 字段。
+    lines.append("\n【问题涉及器件的引脚】格式为「引脚号=引脚名」")
     for ref in sorted(refs):
         c = comps.get(ref)
         if not c:
             continue
-        pins = c.get("pins") or {}
-        shown = ", ".join("%s=%s" % (k, v) for k, v in list(pins.items()))
-        lines.append("  %s（%s）: %s" % (ref, c.get("value", ""), shown))
+        pins = list((c.get("pins") or {}).items())
+        shown = ", ".join("%s=%s" % (k, v) for k, v in pins[:40])
+        more = "" if len(pins) <= 40 else " ……（共 %d 个）" % len(pins)
+        lines.append("  %s（%s）共 %d 脚：%s%s"
+                     % (ref, c.get("value", ""), len(pins), shown, more))
+    lines.append("  ※ ops 里的 pin 必须填等号左边的引脚号，不要填右边的引脚名。")
 
     lines.append("\n【ERC 问题】共 %d 条，必改优先" % len(findings))
     for f in findings:
@@ -103,33 +110,103 @@ def build_prompt(data: dict, findings: list) -> str:
         lines.append("  %s | %s | %s%s | %s" % (
             erc_report.LEVEL_TEXT.get(f["verdict"], f["verdict"]),
             f["kind"], where, name, f["why"]))
+
+    if retry:
+        _ops, bad = retry
+        lines.append("\n【上一轮没通过】你上次给的操作被拒：")
+        for msg in bad[:10]:
+            lines.append("  - " + msg)
+        lines.append("请按上面的合法引脚号重写一版补丁，不要重复同样的错误。")
+        lines.append("如果这个问题确实改网表解决不了（比如必须加器件、加电源符号），"
+                     "就返回空的 ops，并在 summary 里说明原因，不要硬凑一个操作。")
+
     lines.append("\n请给出修补这些问题的网表操作。")
     return "\n".join(lines)
 
 
+# 这几类问题改网表修不了，只能加符号/改库：
+#   power_pin_not_driven —— 引脚其实连着东西，只是网络上没有电源驱动源，正解是加 PWR_FLAG
+#   lib_symbol_issues    —— 符号库定义问题，网表里没有这个概念
+# 实测让模型硬修 power_pin_not_driven，它会把 7805 的输入脚从「经防反接二极管之后」
+# 改接到「二极管之前」—— ERC 是绿了，防反接没了。这类必须交给人。
+_NETLIST_UNFIXABLE = {
+    "power_pin_not_driven",
+    "input_power_pin_not_driven",
+    "lib_symbol_issues",
+    "lib_symbol_mismatch",
+    "duplicate_pin_numbers",
+}
+
+
 def plan(data: dict, findings: list) -> dict:
-    """让模型给补丁。只修「必改」，「待确认」留给人判断。
+    """让模型给补丁并校验。只修「必改」，「待确认」留给人判断。
 
     待确认的意思是「多数情况要连，但存在合理不连的场景」——这种判断模型做不了。
     实测它会把 CH340G 的 V3（内部 3.3V 输出）直接接到 GND 来消掉提示，那是短路。
+
+    校验不过时自动重试一次：把被拒原因原样喂回去，让它按合法引脚号重写。
+    只有「可纠正」的错误才重试；电源接地这类危险操作重试只会换个花样犯错。
     """
     must = [f for f in findings if f["verdict"] == "must_fix"]
     pending = [f for f in findings if f["verdict"] == "review"]
     if not must:
         return {"ok": False,
                 "error": "没有必改项（%d 条待确认需要你自己判断，不自动改）" % len(pending)}
+
+    todo = [f for f in must if f.get("kind") not in _NETLIST_UNFIXABLE]
+    skipped = [f for f in must if f.get("kind") in _NETLIST_UNFIXABLE]
+    if not todo:
+        kinds = "、".join(sorted({str(f.get("kind")) for f in skipped}))
+        return {"ok": False, "rejected": [], "retried": False, "unfixable": True,
+                "error": "%d 条，类型：%s" % (len(skipped), kinds)}
+
     try:
-        out = llm.chat_json(SYSTEM, build_prompt(data, must))
+        out = llm.chat_json(SYSTEM, build_prompt(data, todo))
     except llm.LLMError as exc:
         return {"ok": False, "error": str(exc)}
     ops = out.get("ops") or []
     if not isinstance(ops, list):
         return {"ok": False, "error": "模型返回的 ops 不是列表"}
+
+    good, bad, stats = validate(data, ops)
     summary = str(out.get("summary") or "")
+    retried = False
+
+    # 只给一次重试机会，两种触发：
+    #   a) 模型一条都没给 —— 多半是它认为改网表解决不了，也可能是漏了
+    #   b) 给了但写错（引脚号/位号/格式），且不含危险操作
+    # 电源接地这类危险操作不重试：模型只会换一种方式犯错。
+    if (not ops) or (stats["fixable"] and not stats["danger"]):
+        retried = True
+        reason = bad or ["上一轮你没有给出任何操作"]
+        try:
+            out2 = llm.chat_json(SYSTEM, build_prompt(data, must, retry=(ops, reason)))
+        except llm.LLMError:
+            out2 = None            # 重试本身失败不算致命，把第一次的结果交回去
+        if isinstance(out2, dict):
+            ops2 = out2.get("ops") or []
+            if isinstance(ops2, list):
+                g2, b2, _ = validate(data, ops2)
+                if len(g2) > len(good):
+                    good, bad, ops = g2, b2, ops2
+                    summary = str(out2.get("summary") or summary)
+
+    if not good:
+        if not ops and not bad:
+            # 模型明确表示改不了：这跟「写错被拒」是两回事，别混成一句失败
+            return {"ok": False, "rejected": [], "retried": retried,
+                    "error": "这个问题改网表解决不了" + ("：" + summary if summary else "")}
+        return {"ok": False, "rejected": bad, "retried": retried,
+                "error": "AI 给的补丁一条都没通过校验"}
+
+    if skipped:
+        summary += "（另有 %d 条属于 %s，改网表解决不了，需在 KiCad 里处理）" % (
+            len(skipped), "、".join(sorted({str(f.get("kind")) for f in skipped})))
     if pending:
         summary += "（另有 %d 条待确认项没动，需要你判断）" % len(pending)
-    return {"ok": True, "ops": ops, "summary": summary,
-            "must": len(must), "pending": len(pending)}
+    return {"ok": True, "ops": good, "rejected": bad, "retried": retried,
+            "mapped": stats["mapped"], "summary": summary,
+            "must": len(must), "pending": len(pending), "skipped": len(skipped)}
 
 
 def _kind_of(name: str) -> str:
@@ -146,55 +223,95 @@ def _kind_of(name: str) -> str:
     return "other"
 
 
+def _pin_by_name(pins: dict, token: str) -> str:
+    """模型常把引脚名当引脚号写（pin:"V3"），这里换回真正的编号。
+
+    只在唯一匹配时返回；同名多引脚（NC 引脚）返回空串，交给上层拒绝 ——
+    猜错一个 NC 脚比拒绝更糟。
+    """
+    want = (token or "").strip().upper()
+    if not want:
+        return ""
+    hits = [str(k) for k, v in pins.items() if str(v).strip().upper() == want]
+    return hits[0] if len(hits) == 1 else ""
+
+
 def validate(data: dict, ops: list) -> tuple:
-    """校验补丁，返回（可执行的操作, 被拒绝的说明列表）。
+    """校验补丁，返回（可执行的操作, 被拒绝的说明列表, 统计）。
 
     这一层不能省：模型偶尔会把不存在的引脚号写出来，或者想把 GND 接到 VCC。
     与其让它把网表改坏，不如直接拒掉并说明原因。
+
+    统计里区分两类拒绝：
+      danger  —— 电源与地短接这类危险操作，重试没意义（模型只会换种方式犯错）
+      fixable —— 位号/引脚号/格式写错，把原因喂回去重试一次大概率能改对
     """
     comps = {c.get("ref"): c for c in data.get("components") or []}
     net_names = {n.get("name") for n in data.get("nets") or []}
     good, bad = [], []
+    stats = {"rejected": 0, "danger": 0, "fixable": 0, "mapped": 0}
 
     for op in ops:
         if not isinstance(op, dict):
             bad.append("格式不对：%r" % (op,))
+            stats["rejected"] += 1
+            stats["fixable"] += 1
             continue
         kind = str(op.get("op") or "").lower()
         ref = str(op.get("ref") or "").upper()
         pin = str(op.get("pin") or "")
         why = str(op.get("why") or "")
+        # 前端会把上一轮校验时算出的 note 原样传回来，别在这儿丢掉
+        note = str(op.get("note") or "")
 
         if kind not in ("connect", "disconnect"):
             bad.append("%s.%s：不认识的操作 %s" % (ref, pin, kind))
+            stats["rejected"] += 1
+            stats["fixable"] += 1
             continue
         comp = comps.get(ref)
         if comp is None:
             bad.append("%s.%s：板上没有这个位号" % (ref, pin))
+            stats["rejected"] += 1
+            stats["fixable"] += 1
             continue
-        pins = comp.get("pins") or {}
+        pins = {str(k): v for k, v in (comp.get("pins") or {}).items()}
+
         if pin not in pins:
-            bad.append("%s.%s：%s 没有这个引脚（实际有 %d 个）"
-                       % (ref, pin, ref, len(pins)))
-            continue
+            mapped = _pin_by_name(pins, pin)
+            if not mapped:
+                bad.append("%s.%s：%s 没有这个引脚（实际有 %d 个）"
+                           % (ref, pin, ref, len(pins)))
+                stats["rejected"] += 1
+                stats["fixable"] += 1
+                continue
+            note = note or "（引脚名 %s 自动换成引脚号 %s）" % (pin, mapped)
+            pin = mapped
+            stats["mapped"] += 1
 
         if kind == "disconnect":
-            good.append({"op": "disconnect", "ref": ref, "pin": pin, "why": why})
+            good.append({"op": "disconnect", "ref": ref, "pin": pin,
+                         "why": why, "note": note})
             continue
 
         net = str(op.get("net") or "").strip()
         if not net:
             bad.append("%s.%s：connect 没写接到哪个网络" % (ref, pin))
+            stats["rejected"] += 1
+            stats["fixable"] += 1
             continue
         pin_name = str(pins.get(pin) or "")
         a, b = _kind_of(pin_name), _kind_of(net)
         if {a, b} == {"power", "gnd"}:
             bad.append("%s.%s（%s）不能接到 %s：电源和地短接会烧板子"
                        % (ref, pin, pin_name, net))
+            stats["rejected"] += 1
+            stats["danger"] += 1
             continue
         good.append({"op": "connect", "ref": ref, "pin": pin,
-                     "net": net if net in net_names else net.upper(), "why": why})
-    return good, bad
+                     "net": net if net in net_names else net.upper(),
+                     "why": why, "note": note})
+    return good, bad, stats
 
 
 def apply(data: dict, ops: list) -> tuple:
@@ -216,9 +333,10 @@ def apply(data: dict, ops: list) -> tuple:
 
     for op in ops:
         ref, pin = op["ref"], op["pin"]
+        note = op.get("note") or ""
         old = detach(ref, pin)
         if op["op"] == "disconnect":
-            changes.append("%s.%s 从 %s 断开" % (ref, pin, old or "（本来就没连）"))
+            changes.append("%s.%s 从 %s 断开%s" % (ref, pin, old or "（本来就没连）", note))
             continue
 
         net = op["net"]
@@ -227,7 +345,8 @@ def apply(data: dict, ops: list) -> tuple:
             target = {"name": net, "nodes": []}
             nets.append(target)
         target.setdefault("nodes", []).append({"ref": ref, "pin": pin})
-        changes.append("%s.%s %s→ %s" % (ref, pin, ("（原 %s）" % old) if old else "", net))
+        changes.append("%s.%s %s→ %s%s"
+                       % (ref, pin, ("（原 %s）" % old) if old else "", net, note))
 
     # 摘空的网络去掉，但保留电源/地这种即使空着也可能有意义的
     nets[:] = [n for n in nets
@@ -256,22 +375,22 @@ def main() -> int:
     res = plan(data, findings)
     if not res.get("ok"):
         print("[FAIL] %s" % res.get("error"))
+        for msg in res.get("rejected") or []:
+            print("  [拒绝] %s" % msg)
         return 1
-    print("\n模型给的补丁（%d 条）：%s" % (len(res["ops"]), res.get("summary")))
+
+    print("\n补丁（通过校验 %d 条）：%s" % (len(res["ops"]), res.get("summary")))
     for op in res["ops"]:
         print("  %s" % json.dumps(op, ensure_ascii=False))
-
-    good, bad = validate(data, res["ops"])
-    print("\n通过校验 %d 条，拒绝 %d 条" % (len(good), len(bad)))
-    for msg in bad:
+    for msg in res.get("rejected") or []:
         print("  [拒绝] %s" % msg)
 
-    new, changes = apply(data, good)
+    new, changes = apply(data, res["ops"])
     print("\n改动：")
     for c in changes:
         print("  - %s" % c)
 
-    if "--apply" in sys.argv and good:
+    if "--apply" in sys.argv and res["ops"]:
         shutil.copyfile(net_path, net_path.with_suffix(".json.bak"))
         net_path.write_text(json.dumps(new, ensure_ascii=False, indent=2), encoding="utf-8")
         print("\n[ OK ] 已写回 %s（原文件备份为 .json.bak）" % net_path.name)

@@ -709,8 +709,37 @@ def run_revise(instruction: str, changes: list) -> None:
 # ---------- ERC 反馈闭环 ----------
 # ERC 发现问题 → 模型给网表补丁 → 校验 → 重建 → 再跑 ERC 用数据验收。
 # 只修「必改」；「待确认」要人判断，不自动动。
+# 补丁全废时的兜底：按问题类型给一句能照着做的话，别让用户对着「失败」发呆。
+# 注意 power_pin_not_driven 和 pin_not_driven 是两回事：前者是「网络里没有电源驱动源」，
+# 引脚其实连着东西，改网表没用，得加 PWR_FLAG 符号。
+_ADVICE = {
+    "power_pin_not_driven": "这个网络缺电源驱动源（引脚其实已经连上了）。"
+                            "在 KiCad 里给该网络加一个 PWR_FLAG 符号，改网表没用",
+    "input_power_pin_not_driven": "这个网络缺电源驱动源。在 KiCad 里给该网络加一个 PWR_FLAG 符号",
+    "pin_not_driven": "这脚是输入但没人驱动：接到对应的电源/信号网络，或补一个驱动源",
+    "pin_not_connected": "把这一脚连到它该去的网络（查器件手册或参考设计）",
+    "pin_to_pin": "两个输出脚接在同一网络：断开其中一个，或确认这里确实该并联",
+    "lib_symbol_issues": "符号库定义问题，只能在 KiCad 里改符号，改网表没用",
+}
+
+
+def _manual_hints(findings: list) -> list:
+    """把必改项转成「人话怎么改」，供补丁不可用时兜底。"""
+    out = []
+    for f in findings:
+        where = ("%s.%s" % (f["ref"], f["pin"])) if f.get("pin") else (f.get("ref") or "-")
+        out.append({
+            "where": where,
+            "kind": f.get("kind") or "",
+            "why": f.get("why") or "",
+            "advice": _ADVICE.get(f.get("kind") or "",
+                                  "按 ERC 的说明在 KiCad 里手动调整这一处连接"),
+        })
+    return out
+
+
 def _erc_plan() -> dict:
-    """补丁预览：模型出方案 + 校验 + 换算成人话，但不落盘。"""
+    """补丁预览：模型出方案 + 校验（含一次自动重试），但不落盘。"""
     net = _current_netlist()
     if net is None:
         return {"ok": False, "error": "还没有设计，先生成一块板"}
@@ -724,17 +753,20 @@ def _erc_plan() -> dict:
     if not must:
         return {"ok": False, "error": "没有必改项，不需要修"}
 
-    res = erc_fix.plan(data, findings)
+    res = erc_fix.plan(data, findings)          # plan 内部已经校验并重试过
     if not res.get("ok"):
-        return {"ok": False, "error": res.get("error") or "生成补丁失败"}
+        return {"ok": False,
+                "error": res.get("error") or "生成补丁失败",
+                "rejected": res.get("rejected") or [],
+                "retried": bool(res.get("retried")),
+                "unfixable": bool(res.get("unfixable")),
+                "fallback": _manual_hints(must)}
 
-    good, bad = erc_fix.validate(data, res["ops"])
-    if not good:
-        return {"ok": False, "error": "模型给的补丁一条都没通过校验", "rejected": bad}
-    _, changes = erc_fix.apply(data, good)
-    return {"ok": True, "ops": good, "rejected": bad, "changes": changes,
-            "summary": res.get("summary", ""), "must": len(must),
-            "pending": res.get("pending", 0), "board": _board_of(net)}
+    _, changes = erc_fix.apply(data, res["ops"])
+    return {"ok": True, "ops": res["ops"], "rejected": res.get("rejected") or [],
+            "changes": changes, "summary": res.get("summary", ""),
+            "must": len(must), "pending": res.get("pending", 0),
+            "retried": bool(res.get("retried")), "board": _board_of(net)}
 
 
 def _rollback(board: str) -> None:
@@ -775,7 +807,8 @@ def run_erc_fix(ops: list) -> None:
             raise RuntimeError("还没有设计，先生成一块板")
         board = _board_of(net)
 
-        good, bad = erc_fix.validate(json.loads(net.read_text(encoding="utf-8")), ops)
+        # 前端可能被改过，动手前再校验一遍（plan 阶段已经校验过，这里只防篡改）
+        good, bad, _stats = erc_fix.validate(json.loads(net.read_text(encoding="utf-8")), ops)
         for msg in bad:
             _emit("  [跳过] " + msg)
         if not good:
